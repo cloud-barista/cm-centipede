@@ -366,7 +366,7 @@ specification. The source descriptions are built from `.env` in
 carry only the fields beetle actually reads, and a field it ignores is one that
 goes stale without anything noticing.
 
-**Check.** See [the substitution guard](#the-substitution-guard) below. This is
+**Check.** See [the engine guard](#the-engine-guard) below. This is
 the step that makes the difference between a test environment and a surprise.
 
 **Inject.** The recommendation deliberately leaves three things empty, and all
@@ -435,41 +435,38 @@ between.
 
 ---
 
-## The substitution guard
+## The engine guard
 
-**Asked for an engine a CSP does not have, cm-beetle answers `200 OK` with a
-different one.** From `pkg/core/recommendation/rdbms.go`:
+**Asked for an engine a CSP does not have, cm-beetle refuses — it does not
+substitute another one.** From `pkg/core/recommendation/rdbms.go`:
 
 ```go
-if targetEngine == "mariadb" && !isMariaDBSupported(desiredCsp, support, hasSupport) {
-    targetEngine = "mysql"
-    warning := fmt.Sprintf("MariaDB is not supported on CSP '%s'. ...")
+// 3. Validate that each source instance's engine is supported on the target CSP (strictly NO fallback)
+if !isDBEngineSupported(support, hasSupport, targetEngine) {
+    err := fmt.Errorf("dbEngine '%s' is not supported on CSP '%s' (supported engines: %v)", ...)
 ```
 
-An engine it does not know at all — `postgresql` today — becomes `mysql` the same
-way, a few lines above.
+The engine list it checks against is cb-tumblebug's support matrix, so MariaDB
+on NCP and `postgresql` on any CSP are both refused this way. Earlier beetle
+releases answered `200 OK` with `mysql` and a warning instead; v0.6.x does not.
 
-For a recommendation engine that is right: the caller asked for somewhere to put
-their data, and MySQL is closer than nothing. For beetleenv it is not.
-`prepare.sh aws database --engine mariadb` that quietly builds a MySQL instance
-gives cm-centipede the wrong thing to migrate, and the mistake surfaces much
-later, somewhere else.
-
-So the answer is compared against the request, and a substitution stops the run
-before anything is created:
-
-```
-[WARN]  beetle: mariadb is not supported on CSP 'aws'. Recommended MySQL as fallback ...
-[ERROR] beetle recommended 'mysql' for a requested 'mariadb' on aws.
-        That is its documented fallback, not an error on its side - but creating a
-        mysql instance when a mariadb was asked for would be the wrong test
-        resource, so nothing has been created.
-```
-
-There are two earlier checks as well, so the usual case never gets that far:
+beetleenv still checks first, because beetle's refusal arrives only at
+recommendation time, after `prepare.sh` has already created the shared network.
 `assert_engine_known` rejects an engine cm-beetle cannot build at all, and
 `assert_engine_supported` rejects one this CSP does not offer, both before the
-first resource is created.
+first resource is created:
+
+```
+[ERROR] ncp does not offer a managed mariadb.
+        Engines it does offer: mysql
+        Drop mariadb from BEETLEENV_NCP_DB_ENGINES.
+```
+
+The recommendation's engine is also compared against the request as a last
+check. With beetle refusing instead of substituting it should never fire, but
+`prepare.sh aws database --engine mariadb` that built a MySQL instance would
+give cm-centipede the wrong thing to migrate, and that mistake would only
+surface much later, somewhere else.
 
 ---
 
@@ -848,15 +845,16 @@ missing.
 
 Neither can be created through cm-beetle today.
 
-**PostgreSQL** is the near one. cb-tumblebug and cb-spider already carry it —
-`./scripts/catalog.sh ncp engines` lists it — but cm-beetle's managed RDBMS model
-declares `dbEngine` as `enums:"mysql,mariadb"` and maps anything else to mysql.
-So beetleenv refuses it explicitly:
+**PostgreSQL** is the near one. cb-spider already carries it, but cm-beetle's
+managed RDBMS model declares `dbEngine` as `enums:"mysql,mariadb"`, and the
+support matrix it reads from cb-tumblebug lists postgresql for no CSP —
+`./scripts/catalog.sh <csp> engines` shows it — so beetle refuses it. beetleenv
+refuses it first, before the shared network is created:
 
 ```
 [ERROR] engine 'postgresql' is not supported by cm-beetle yet.
-        Its managed RDBMS API declares enums:"mysql,mariadb", and a request for
-        anything else is answered with a mysql recommendation instead of an error.
+        Its managed RDBMS API declares enums:"mysql,mariadb", and its
+        recommendation refuses any other engine on every CSP.
 ```
 
 When beetle's engine list grows, `BEETLEENV_SUPPORTED_ENGINES` in
