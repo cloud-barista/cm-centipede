@@ -2,6 +2,8 @@ package migration
 
 import (
 	"fmt"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/cloud-barista/cm-centipede/data-mig"
@@ -52,7 +54,7 @@ func resolveManagedTLS(ref commonmodel.BeetleDBRef, acc *beetle.DBConfig) (tlsDe
 	}
 
 	st, lookupErr := beetle.GetSecureTransport(ref, pick(ref.Username, acc.Username))
-	d, err := decideAutoTLS(st, lookupErr, ref.TLSCAPEM != "", time.Now())
+	d, err := decideAutoTLS(st, lookupErr, ref.TLSCAPEM != "", acc.Host, time.Now())
 	if err != nil {
 		return tlsDecision{}, fmt.Errorf("beetle rdbms %q: %w", ref.RdbmsID, err)
 	}
@@ -77,9 +79,17 @@ func resolveManagedTLS(ref commonmodel.BeetleDBRef, acc *beetle.DBConfig) (tlsDe
 // checked names the verify mode that checks it.
 //
 // The CA is cleared wherever the mode does not verify, since data-mig refuses
-// a CA it would not consult. now is the clock the collected CA's expiry is
-// judged against.
-func decideAutoTLS(st *beetle.SecureTransport, lookupErr error, userCAGiven bool, now time.Time) (tlsDecision, error) {
+// a CA it would not consult. host is the endpoint data-mig will connect to,
+// and now is the clock the collected CA's expiry is judged against.
+//
+// VERIFY_IDENTITY is taken as verify-full only when host is a name. cb-spider
+// reports it whenever the server certificate carries any SAN at all
+// (RDBMSTLSProbe.go fetchRDBMSCACertificate), without checking that one of them
+// matches the address clients use. An endpoint that is an IP address — a Cloud
+// SQL public IP, for one — then fails hostname verification against a
+// certificate that names only DNS SANs ("doesn't contain any IP SANs"), so an
+// IP endpoint is verified by chain alone, against the same collected CA.
+func decideAutoTLS(st *beetle.SecureTransport, lookupErr error, userCAGiven bool, host string, now time.Time) (tlsDecision, error) {
 	var d tlsDecision
 
 	switch {
@@ -104,7 +114,14 @@ func decideAutoTLS(st *beetle.SecureTransport, lookupErr error, userCAGiven bool
 		}
 		d.Mode = datamig.TLSModeVerifyCA
 		if st.RecommendedSSLMode == sslModeVerifyIdentity {
-			d.Mode = datamig.TLSModeVerifyFull
+			if isIPHost(host) {
+				d.Warns = append(d.Warns, fmt.Sprintf(
+					"%s, but the endpoint %s is an IP address and cb-spider's SAN check does not "+
+						"confirm an IP SAN; connecting with tlsMode %s (chain verified, hostname not)",
+					d.Reason, host, d.Mode))
+			} else {
+				d.Mode = datamig.TLSModeVerifyFull
+			}
 		}
 		d.CAPEM = st.CAPEM
 		if w := caExpiryWarn(st.CANotAfter, now); w != "" {
@@ -142,6 +159,12 @@ func decideAutoTLS(st *beetle.SecureTransport, lookupErr error, userCAGiven bool
 			"name verify-ca or verify-full to verify against it")
 	}
 	return d, nil
+}
+
+// isIPHost reports whether host is an IP address rather than a name. A bracketed
+// IPv6 literal counts as one.
+func isIPHost(host string) bool {
+	return net.ParseIP(strings.Trim(strings.TrimSpace(host), "[]")) != nil
 }
 
 // caExpiryWarn returns a warning when the collected CA has expired or is about
