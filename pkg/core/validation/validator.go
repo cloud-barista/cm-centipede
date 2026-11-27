@@ -498,10 +498,13 @@ func resolveOSLoc(ref commonmodel.ConnectionRef, path string) (datamig.StorageLo
 	return migration.ResolveObjectStorageLoc(ref, path, nil)
 }
 
-// normalizeETag strips surrounding double quotes from an ETag value.
-// MinIO and S3-compatible stores often return ETags quoted as `"abc123"`.
+// normalizeETag strips surrounding double quotes from an ETag value and folds
+// it to lower case. MinIO and S3-compatible stores often return ETags quoted as
+// `"abc123"`, and they disagree on the case of the hex digest: MinIO and S3
+// answer in lower case, Alibaba OSS in upper case. The digest is the same
+// either way, so a case difference must not read as a content mismatch.
 func normalizeETag(etag string) string {
-	return strings.Trim(etag, `"`)
+	return strings.ToLower(strings.Trim(etag, `"`))
 }
 
 // ── Cross-Storage Validation ──────────────────────────────────────────────────
