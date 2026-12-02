@@ -37,6 +37,12 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "description": "Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database",
+                        "name": "category",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
                         "description": "Inclusive lower bound on created_at (yyyy-mm-dd)",
                         "name": "dateFrom",
                         "in": "query"
@@ -147,6 +153,12 @@ const docTemplate = `{
                         "type": "string",
                         "description": "Filter by status (pending|running|completed|failed|cancelled)",
                         "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database",
+                        "name": "category",
                         "in": "query"
                     },
                     {

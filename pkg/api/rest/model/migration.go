@@ -382,6 +382,16 @@ const (
 	MaxLastDays = 3650
 )
 
+// Migration categories accepted by the category list filter. A migration
+// belongs to exactly one, picked by the first unit kind its plan carries in
+// this order: file systems, then object storage, then databases — the same
+// precedence the UI uses to label a run from its PlanSummary.
+const (
+	CategoryFileSystem    = "filesystem"
+	CategoryObjectStorage = "objectstorage"
+	CategoryDatabase      = "database"
+)
+
 // MigrationListFilter is the parsed form of the query parameters shared by
 // GET /centipede/migration and GET /centipede/migration/all.
 //
@@ -391,6 +401,10 @@ type MigrationListFilter struct {
 	// Status filters on the status column. Empty means no filter; an unknown
 	// value is not rejected and simply matches nothing.
 	Status string
+
+	// Category filters on the plan's category (CategoryFileSystem,
+	// CategoryObjectStorage or CategoryDatabase). Empty means no filter.
+	Category string
 
 	// DateFrom is the inclusive lower bound on created_at. Empty means none.
 	DateFrom string
@@ -416,6 +430,17 @@ type MigrationListFilter struct {
 // applies its own default window on top of the result.
 func ParseMigrationListFilter(c echo.Context) (MigrationListFilter, error) {
 	f := MigrationListFilter{Status: c.QueryParam("status")}
+
+	// Unlike status, an unknown category is rejected: the category is derived
+	// from the plan rather than stored, so a misspelling would otherwise look
+	// like an empty history instead of a bad request.
+	switch rawCategory := strings.TrimSpace(c.QueryParam("category")); rawCategory {
+	case "", CategoryFileSystem, CategoryObjectStorage, CategoryDatabase:
+		f.Category = rawCategory
+	default:
+		return f, fmt.Errorf("category must be one of %s, %s or %s (got %q)",
+			CategoryFileSystem, CategoryObjectStorage, CategoryDatabase, rawCategory)
+	}
 
 	rawFrom := strings.TrimSpace(c.QueryParam("dateFrom"))
 	rawTo := strings.TrimSpace(c.QueryParam("dateTo"))

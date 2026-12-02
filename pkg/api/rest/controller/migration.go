@@ -166,6 +166,7 @@ const defaultAllLastDays = 7
 //	@Tags			migration
 //	@Produce		json
 //	@Param			status		query		string	false	"Filter by status (pending|running|completed|failed|cancelled)"
+//	@Param			category	query		string	false	"Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database"
 //	@Param			dateFrom	query		string	false	"Inclusive lower bound on created_at (yyyy-mm-dd)"
 //	@Param			dateTo		query		string	false	"Inclusive upper bound on created_at (yyyy-mm-dd)"
 //	@Param			lastDays	query		int		false	"Last N calendar days including today (0-3650; 0 means no limit). Cannot be combined with dateFrom or dateTo"
@@ -205,6 +206,7 @@ func ListMigration(c echo.Context) error {
 //	@Tags			migration
 //	@Produce		json
 //	@Param			status		query		string	false	"Filter by status (pending|running|completed|failed|cancelled)"
+//	@Param			category	query		string	false	"Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database"
 //	@Param			dateFrom	query		string	false	"Inclusive lower bound on created_at (yyyy-mm-dd)"
 //	@Param			dateTo		query		string	false	"Inclusive upper bound on created_at (yyyy-mm-dd)"
 //	@Param			lastDays	query		int		false	"Last N calendar days including today (0-3650; 0 means no limit, default 7). Cannot be combined with dateFrom or dateTo"
