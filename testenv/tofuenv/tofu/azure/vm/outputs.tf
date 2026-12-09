@@ -33,6 +33,11 @@ output "key_file" {
   value       = local.host_key_path
 }
 
+output "ssh_port" {
+  description = "SSH port, the one inbound port the NSG opens"
+  value       = 22
+}
+
 output "ssh_command" {
   description = "Ready-to-use SSH command"
   value       = "ssh -i ${local.host_key_path} ${local.ssh_user}@${azurerm_public_ip.this.ip_address}"

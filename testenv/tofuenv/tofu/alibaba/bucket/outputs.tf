@@ -13,6 +13,16 @@ output "s3_endpoint" {
   value       = local.oss_endpoint
 }
 
+output "s3_endpoint_url" {
+  description = "S3-compatible API endpoint as a URL (HTTPS, port 443)"
+  value       = "https://${local.oss_endpoint}:443"
+}
+
+output "s3_endpoint_port" {
+  description = "Port of the S3-compatible API endpoint"
+  value       = 443
+}
+
 output "s3cmd_hint" {
   description = "Example command for checking the bucket with the AWS CLI"
   value       = "aws --endpoint-url https://${local.oss_endpoint} s3 ls s3://${alicloud_oss_bucket.this.bucket}"

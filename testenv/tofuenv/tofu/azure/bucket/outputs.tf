@@ -22,6 +22,16 @@ output "s3_endpoint" {
   value       = "${local.storage_account_name}.blob.core.windows.net"
 }
 
+output "s3_endpoint_url" {
+  description = "Blob service endpoint as a URL (HTTPS, port 443)"
+  value       = "https://${local.storage_account_name}.blob.core.windows.net:443"
+}
+
+output "s3_endpoint_port" {
+  description = "Port of the Blob service endpoint"
+  value       = 443
+}
+
 output "name_prefix" {
   description = "Name prefix, and the tofu workspace this environment lives in"
   value       = var.azure_name_prefix

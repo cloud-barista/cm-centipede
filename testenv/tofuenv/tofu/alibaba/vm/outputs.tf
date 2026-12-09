@@ -37,6 +37,11 @@ output "key_pair_name" {
   value = alicloud_ecs_key_pair.vm.key_pair_name
 }
 
+output "ssh_port" {
+  description = "SSH port, the one inbound port the network module's security group opens"
+  value       = 22
+}
+
 output "ssh_command" {
   description = "Ready-to-use SSH command"
   value       = "ssh -i ${local.host_key_path} ${local.ssh_user}@${alicloud_instance.vm.public_ip}"

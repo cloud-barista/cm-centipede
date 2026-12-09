@@ -17,6 +17,16 @@ output "s3_endpoint" {
   value       = "storage.googleapis.com"
 }
 
+output "s3_endpoint_url" {
+  description = "S3-compatible XML API endpoint as a URL (HTTPS, port 443)"
+  value       = "https://storage.googleapis.com:443"
+}
+
+output "s3_endpoint_port" {
+  description = "Port of the S3-compatible XML API endpoint"
+  value       = 443
+}
+
 output "project_id" {
   description = "Project the bucket is in (GCP_PROJECT_ID)"
   value       = var.gcp_project_id
