@@ -18,10 +18,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
     cat <<'EOF'
-Usage: ./scripts/catalog.sh <csp> <kind> [--json]
+Usage: ./scripts/catalog.sh <csp> <kind> [--engine <engine>] [--json]
 
 Kinds:
-  rdbms            engines, versions, instance specs and storage for managed RDBMS
+  rdbms            engines, versions, instance specs and storage for managed RDBMS,
+                   one block per engine cm-beetle can create on this CSP. Each
+                   engine is a separate lookup and can take about a minute;
+                   --engine <engine> asks for one only
   engines          just the engine list, one per line
   objectstorage    object storage feature support
   vmspec           VM specs beetle would recommend for the source profile in .env
@@ -35,6 +38,7 @@ empty answer from either is why a VM recommendation can come back with nothing.
 
 Examples:
   ./scripts/catalog.sh aws rdbms
+  ./scripts/catalog.sh aws rdbms --engine mariadb
   ./scripts/catalog.sh ncp engines
   ./scripts/catalog.sh aws vmspec
   ./scripts/catalog.sh aws rdbms --json | jq .
@@ -44,11 +48,16 @@ EOF
 CSP=""
 KIND=""
 AS_JSON=0
+ENGINE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --json)    AS_JSON=1 ;;
+        --engine)
+            [ $# -ge 2 ] || die "--engine needs a value"
+            ENGINE="$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')"
+            shift ;;
         -*)        usage >&2; die "unknown option: $1" ;;
         *)
             if   [ -z "$CSP" ];  then CSP="$1"
@@ -63,6 +72,9 @@ done
 if [ -z "$CSP" ] || [ -z "$KIND" ]; then
     usage >&2
     exit 1
+fi
+if [ -n "$ENGINE" ] && [ "$KIND" != "rdbms" ]; then
+    die "--engine applies to 'rdbms' only"
 fi
 
 preflight
@@ -87,17 +99,49 @@ show_engines() {
     printf '%s\n' "$engines"
 }
 
+# capability_engines — the engines show_rdbms looks up: --engine when given,
+#   otherwise every engine cb-tumblebug reports for this CSP that cm-beetle can
+#   also create. An engine beetle cannot create is left out because nothing in
+#   beetleenv can act on what it would show.
+capability_engines() {
+    local e
+    if [ -n "$ENGINE" ]; then
+        printf '%s\n' "$ENGINE"
+        return 0
+    fi
+    for e in $(show_engines 2>/dev/null | tr '[:upper:]' '[:lower:]'); do
+        case " ${BEETLEENV_SUPPORTED_ENGINES} " in
+            *" ${e} "*) printf '%s\n' "$e" ;;
+        esac
+    done
+}
+
+# capability_path <engine> — cm-beetle's capability endpoint answers for ONE
+#   engine: without dbEngine its tumblebug client fills in mysql
+#   (pkg/client/tumblebug/rdbms.go), so the engine is always named here. An
+#   engine cb-tumblebug has not cached yet can take about a minute.
+capability_path() {
+    printf '/recommendation/middleware/rdbms/capability?connectionName=%s&dbEngine=%s' \
+        "$(urlq "$CONN")" "$(urlq "$1")"
+}
+
 show_rdbms() {
-    local support cap engines
+    local support cap caps engines engine
 
     support="$(rdbms_support "$CSP")"
+    engines="$(capability_engines)"
+
     if [ "$AS_JSON" -eq 1 ]; then
-        if bt_get "/recommendation/middleware/rdbms/capability?connectionName=$(urlq "$CONN")"; then
-            cap="$(bt_payload)"
-        else
-            cap='{}'
-        fi
-        jq -n --argjson support "$support" --argjson capability "$cap" \
+        caps='{}'
+        for engine in $engines; do
+            if bt_get "$(capability_path "$engine")"; then
+                cap="$(bt_payload)"
+            else
+                cap='{}'
+            fi
+            caps="$(jq -n --argjson all "$caps" --arg e "$engine" --argjson c "$cap" '$all + {($e): $c}')"
+        done
+        jq -n --argjson support "$support" --argjson capability "$caps" \
               '{support: $support, capability: $capability}'
         return 0
     fi
@@ -112,30 +156,38 @@ show_rdbms() {
         "  storage selectable   \(.storageTypeSelectable // false)",
         (if .note then "  note                 \(.note)" else empty end)'
 
-    # cm-beetle's capability endpoint takes a connection name and no engine, so
-    # what comes back describes the connection's default engine. Versions and
-    # specs per engine are what the recommendation resolves at prepare time.
-    if ! bt_get "/recommendation/middleware/rdbms/capability?connectionName=$(urlq "$CONN")"; then
-        log_warn "no live capability for ${CONN} - $(bt_message)"
+    # One lookup per engine - see capability_path. Versions differ completely
+    # between engines (MySQL 8.4, MariaDB 10.11), so a single answer would
+    # describe only one of the engines in _DB_ENGINES.
+    if [ -z "$engines" ]; then
         printf '\n'
-        return 0
+        log_warn "no engine to look up for ${CSP}: cb-tumblebug lists none that cm-beetle can create"
+    else
+        printf '\n'
+        log_info "looking up ${engines//$'\n'/ } - each can take about a minute"
     fi
 
-    printf '\n'
-    log_step "live capability — ${CONN}"
-    bt_payload | jq -r '
-        .supports // {} |
-        "  engine               \(.dbEngine // "-")",
-        "  versions             \((.supportedVersions // []) | join(", "))",
-        "  instance specs       \((.dbInstanceSpecOptions // []) | length) options" +
-            (if ((.dbInstanceSpecOptions // []) | length) > 0
-             then ", e.g. \((.dbInstanceSpecOptions // [])[0:5] | join(", "))" else "" end),
-        "  storage types        \((.storageTypeOptions // ["(not selectable)"]) | join(", "))",
-        "  storage size         \(.storageSizeRange.min // "-") - \(.storageSizeRange.max // "-") GB",
-        "  requires subnet      \(.requiresSubnet // false)",
-        "  requires sec. group  \(.requiresSecurityGroup // false)",
-        "  public access        \(.supportsPublicAccess // false)",
-        "  high availability    \(.supportsHighAvailability // false)"'
+    for engine in $engines; do
+        printf '\n'
+        log_step "live capability — ${CONN} (${engine})"
+        if ! bt_get "$(capability_path "$engine")"; then
+            log_warn "no live capability for ${CONN} ${engine} - $(bt_message)"
+            continue
+        fi
+        bt_payload | jq -r '
+            .supports // {} |
+            "  engine               \(.dbEngine // "-")",
+            "  versions             \((.supportedVersions // []) | join(", "))",
+            "  instance specs       \((.dbInstanceSpecOptions // []) | length) options" +
+                (if ((.dbInstanceSpecOptions // []) | length) > 0
+                 then ", e.g. \((.dbInstanceSpecOptions // [])[0:5] | join(", "))" else "" end),
+            "  storage types        \((.storageTypeOptions // ["(not selectable)"]) | join(", "))",
+            "  storage size         \((.storageSizeRangeGB // .storageSizeRange).min // "-") - \((.storageSizeRangeGB // .storageSizeRange).max // "-") GB",
+            "  requires subnet      \(.requiresSubnet // false)",
+            "  requires sec. group  \(.requiresSecurityGroup // false)",
+            "  public access        \(.supportsPublicAccess // false)",
+            "  high availability    \(.supportsHighAvailability // false)"'
+    done
 
     engines="$(show_engines 2>/dev/null || true)"
     if [ -n "$engines" ]; then

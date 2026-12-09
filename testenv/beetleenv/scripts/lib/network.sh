@@ -180,15 +180,11 @@ load_network() {
 assert_vm_zone() {
     local csp="$1" conn zone assigned
 
-    if [ -z "${TUMBLEBUG_URL:-}" ]; then return 0; fi
-
     conn="$(connection_name "$csp")"
     zone="$(csp_env "$csp" ZONE)"
     if [ -z "$zone" ]; then return 0; fi
 
-    if ! tb_request GET "/connConfig/$(urlq "$conn")" ""; then return 0; fi
-    assigned="$(printf '%s' "$BT_BODY" \
-        | jq -r '.regionZoneInfo.assignedZone // empty' 2>/dev/null || true)"
+    assigned="$(connection_zone "$csp")"
     if [ -z "$assigned" ]; then return 0; fi
 
     if [ "$(csp_lower "$assigned")" = "$(csp_lower "$zone")" ]; then
@@ -201,6 +197,51 @@ assert_vm_zone() {
        that with an error that names neither zone nor spec.
 
        The VM always uses the first subnet, so swap the two zones:
+         BEETLEENV_$(csp_upper "$csp")_ZONE=${assigned}
+         BEETLEENV_$(csp_upper "$csp")_ZONE2=${zone}
+
+       A vNet that already exists keeps the zones it was built with, so remove it
+       too if there is one:
+         ./scripts/teardown.sh ${csp} all"
+}
+
+# connection_zone <csp> — the zone cb-tumblebug assigned to <csp>-<region>, or
+#   empty when there is none (Azure) or it cannot be read.
+connection_zone() {
+    if [ -z "${TUMBLEBUG_URL:-}" ]; then return 0; fi
+    if ! tb_request GET "/connConfig/$(urlq "$(connection_name "$1")")" ""; then return 0; fi
+    printf '%s' "$BT_BODY" | jq -r '.regionZoneInfo.assignedZone // empty' 2>/dev/null || true
+}
+
+# assert_db_zone <csp> — Alibaba only: the RDS instance has to land in the first
+#   subnet's zone.
+#
+#   cb-spider's Alibaba driver sends the connection's zone as ZoneId and the
+#   first subnet as VSwitchId (alibaba/resources/RDBMSHandler.go), and checks
+#   neither against the other. A vSwitch in another zone is then refused by
+#   Alibaba at create time. Other CSPs place a managed database by region, or
+#   use the subnets as a set, so this is not checked for them.
+assert_db_zone() {
+    local csp="$1" conn zone assigned
+
+    [ "$(csp_lower "$csp")" = "alibaba" ] || return 0
+
+    conn="$(connection_name "$csp")"
+    zone="$(csp_env "$csp" ZONE)"
+    if [ -z "$zone" ]; then return 0; fi
+
+    assigned="$(connection_zone "$csp")"
+    if [ -z "$assigned" ]; then return 0; fi
+
+    if [ "$(csp_lower "$assigned")" = "$(csp_lower "$zone")" ]; then
+        return 0
+    fi
+
+    die "the database would go in ${assigned} (connection ${conn}'s zone), but the
+       first subnet - the vSwitch cb-spider hands it - is in ${zone}.
+       Alibaba refuses an RDS instance whose vSwitch is in another zone.
+
+       Swap the two zones:
          BEETLEENV_$(csp_upper "$csp")_ZONE=${assigned}
          BEETLEENV_$(csp_upper "$csp")_ZONE2=${zone}
 

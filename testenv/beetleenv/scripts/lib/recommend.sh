@@ -178,7 +178,10 @@ assert_engine_supported() {
 #   the last word on both. ncpDBACGToAllowAllInbound goes in on NCP only - beetle
 #   rejects it anywhere else.
 #
-#   engineVersion empty means beetle picks the newest version the CSP supports.
+#   engineVersion empty means beetle chooses: AutoFillSourceRDBMSDefaults fills
+#   in 8.0 for MySQL and 10.6 for MariaDB, and selectEngineVersion takes the
+#   first catalogue version that matches it - not the newest
+#   (pkg/core/recommendation/rdbms.go).
 #   No innerDatabases: beetleenv creates the instance and nothing inside it.
 recommend_rdbms() {
     local csp="$1" engine="$2" body result got
@@ -254,6 +257,29 @@ recommend_rdbms() {
     fi
 
     printf '%s' "$result"
+}
+
+# assert_rdbms_version <csp> <request json> — stop a create that would build a
+#   different version than the request names.
+#
+#   Azure only. cb-spider's Azure driver maps "5.7" to 5.7 and "8.0" / "8.0.21"
+#   to 8.0.21, and every other string to 8.0.21 as well - without an error or a
+#   warning (azure/resources/RDBMSHandler.go). The live catalogue lists 8.4 and
+#   9.5 too, so a request pinned to either is recommended as asked and then built
+#   as 8.0.21, while every record calls it the version that was asked for. An
+#   unpinned request is not affected: beetle fills in 8.0, which becomes 8.0.21.
+assert_rdbms_version() {
+    local csp="$1" version
+    [ "$(csp_lower "$csp")" = "azure" ] || return 0
+
+    version="$(printf '%s' "$2" | jq -r '.targetRDBMSInstances[0].dbEngineVersion // empty')"
+    case "$version" in
+        5.7|8.0|8.0.21) return 0 ;;
+    esac
+    die "the request asks Azure for MySQL '${version:-(empty)}', but cb-spider can create only
+       5.7 and 8.0.21 there - anything else silently becomes 8.0.21.
+       Pin a version it honours:
+         BEETLEENV_AZURE_DB_SRC_ENGINE_VERSION_MYSQL=8.0.21"
 }
 
 # inject_rdbms_target <recommendation json> <csp> <name> — fill in what the
