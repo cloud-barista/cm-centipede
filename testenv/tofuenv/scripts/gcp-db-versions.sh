@@ -198,7 +198,7 @@ tiers() {
     print_lines "Predefined Cloud SQL tiers in ${REGION} matching /${TIER_FILTER}/ (TF_VAR_gcp_${1}_tier)" \
         "[.tiers[] | select(.tier | test(\"${TIER_FILTER}\"))] | sort_by(.ram_gb, .tier)
          | map(\"  \(.tier)  ->  \(.ram_gb) GB\"
-               + (if .tier | test(\"optimized\") then \"  [Enterprise Plus only - refused by the module]\" else \"\" end))
+               + (if .tier | test(\"optimized\") then \"  [Enterprise Plus only - not supported]\" else \"\" end))
          | join(\"\n\")"
     echo -e "${YELLOW}  The module runs the Enterprise edition; the *-optimized-* tiers belong to Enterprise Plus.${NC}"
     echo
