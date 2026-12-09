@@ -89,10 +89,14 @@ cp_preflight() {
 # ---------------------------------------------------------------------------
 # The target connection — a beetleObjectStorage reference
 # ---------------------------------------------------------------------------
-# A reference, not credentials: centipede resolves it through cm-beetle and
-# data-mig reaches the bucket over cb-tumblebug's ObjectStorage API. No S3 key
-# for the target exists anywhere in this folder, which is the whole reason the
-# beetle path is worth testing separately from an inline minio target.
+# A reference, not credentials. cm-beetle is not called for it: centipede takes
+# the nsId/osId pair as is (ToTumblebugOSConfig, pkg/core/migration/
+# objectstorage.go), and data-mig reaches the bucket over cb-tumblebug's
+# ObjectStorage API directly - presigned URLs to write, the object list to
+# validate - with the endpoint and account from cm-centipede.yaml's tumblebug
+# section. cm-beetle only creates and deletes the bucket, in lib/beetle.sh.
+# No S3 key for the target exists anywhere in this folder, which is the whole
+# reason this path is worth testing separately from an inline minio target.
 cp_dst_connection() {
 	jq -n --arg ns "$MATRIX_NS" --arg os "$1" \
 		'{source:"beetleObjectStorage", beetleObjectStorage:{nsId:$ns, osId:$os}}'
@@ -324,8 +328,26 @@ cp_migration_logs() {
 #   seed would start producing multipart ETags, which are not comparable across
 #   implementations, and this verdict would stop meaning what it says.
 cp_validate() {
-	local tmp code waited=0
-	CP_VALIDATION=""; CP_ERROR=""
+	local tmp code waited=0 settle
+	CP_VALIDATION=""; CP_ERROR=""; CP_UNVERIFIED=0
+
+	# Wait out cb-tumblebug's GET cache before the destination is listed.
+	#
+	# data-mig lists a beetleObjectStorage bucket with
+	# GET /ns/{ns}/resources/objectStorage/{osId}, and cb-tumblebug answers that
+	# from its own call to cb-spider, which ExecuteHttpRequest caches per URL for
+	# ShortDuration - 2 seconds (src/core/common/client/client.go). Step 1 reads
+	# the new bucket back through that same call, while it is still empty. A
+	# small bucket then uploads and reaches validation inside those 2 seconds,
+	# and the listing it gets is the cached empty one: every object reads as
+	# "missing in destination" although the upload succeeded and the bucket
+	# holds them. The cache key is the cb-spider URL, so nothing a caller adds to
+	# its own request gets past it - waiting is the only way round it.
+	settle="${VALIDATION_SETTLE_SEC:-3}"
+	if [ "$settle" -gt 0 ] 2>/dev/null; then
+		info "    waiting ${settle}s for cb-tumblebug's 2s listing cache to expire"
+		sleep "$settle"
+	fi
 
 	tmp="$(mktemp)"
 	code="$(cp_curl POST "/migration/$CP_MIGRATION_ID/validation" "" "$tmp")"
@@ -360,6 +382,19 @@ cp_validate() {
 			"$tmp" 2>/dev/null | head -1 | cut -c1-400)"
 		[ -n "$CP_ERROR" ] || CP_ERROR="validation status $CP_VALIDATION"
 	fi
+
+	# Objects centipede could compare by size only. Their ETag is not an MD5 of
+	# the content - Azure Blob's is an opaque "0x8D..." version stamp - so the
+	# validation passes on size alone and says so in a warning, which does not
+	# change validationStatus. Counted here so a PASS that verified no content
+	# does not read the same as one that did. The count leads the message:
+	#   "9 object(s) matched by size but not content-verified (...): a, b, ..."
+	CP_UNVERIFIED="$(jq -r '[(.data.details // [])[]?
+	                         | select(.status == "warning")
+	                         | (.message // "")
+	                         | select(test("not content-verified"))
+	                         | (capture("^(?<n>[0-9]+) ").n // "0") | tonumber] | add // 0' \
+		"$tmp" 2>/dev/null || echo 0)"
 	rm -f "$tmp"
 	[ "$CP_VALIDATION" = "passed" ]
 }

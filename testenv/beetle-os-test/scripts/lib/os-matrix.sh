@@ -258,7 +258,13 @@ run_cell() {
 
 	ended="$(date +%s)"; elapsed=$((ended - started))
 	if [ "$CP_VALIDATION" = "passed" ]; then
-		finish_cell "$key" PASS "$elapsed" "validation passed (${SRC_OBJECTS[$bucket]:-?} objects)"
+		# A size-only count is part of the detail, not of the verdict: centipede
+		# passed the cell, and what it could not verify is said beside it.
+		if [ "${CP_UNVERIFIED:-0}" -gt 0 ] 2>/dev/null; then
+			finish_cell "$key" PASS "$elapsed" "validation passed (${SRC_OBJECTS[$bucket]:-?} objects, ${CP_UNVERIFIED} size-only)"
+		else
+			finish_cell "$key" PASS "$elapsed" "validation passed (${SRC_OBJECTS[$bucket]:-?} objects)"
+		fi
 		cleanup_cell "$csp" "$os_id" 0
 	else
 		finish_cell "$key" FAIL "$elapsed" "validation $CP_VALIDATION - $CP_ERROR"
@@ -673,7 +679,7 @@ matrix_defaults() {
 	# would answer "OS_CSPS=" by running every CSP, which is the opposite of what
 	# was asked. An unset value still takes the default, so commenting the key out
 	# behaves as it reads.
-	OS_CSPS="${OS_CSPS-aws ncp}"
+	OS_CSPS="${OS_CSPS-aws ncp alibaba azure gcp}"
 	OS_SRC_BUCKETS="${OS_SRC_BUCKETS-raw-data processed-data images documents backups logs}"
 
 	# The source container

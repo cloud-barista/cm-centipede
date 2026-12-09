@@ -43,7 +43,7 @@ esac
 
 MATRIX_NS="${MATRIX_NS:-cpbos01}"
 MATRIX_NAME_PREFIX="${MATRIX_NAME_PREFIX:-cpbos}"
-OS_CSPS="${OS_CSPS:-aws ncp}"
+OS_CSPS="${OS_CSPS:-aws ncp alibaba azure gcp}"
 MATRIX_TMP="$(mktemp -d "${TMPDIR:-/tmp}/cpbossupport.XXXXXX")"
 trap 'rm -rf "$MATRIX_TMP"' EXIT INT TERM
 
