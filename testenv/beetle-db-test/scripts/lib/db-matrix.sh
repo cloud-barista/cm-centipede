@@ -441,11 +441,33 @@ wait_target_reachable() {
 	done
 	printf '\n' >&2
 	fail "cannot reach the target endpoint: $RDBMS_HOST:$RDBMS_PORT (${timeout}s)"
-	if [ "$(lower "$CSP")" != "ncp" ]; then
+	# What opens the address differs per CSP. Only on AWS is it the matrix's own
+	# security group; the managed services below ignore it and are opened by
+	# cb-spider instead, so that is where to look.
+	case "$(lower "$CSP")" in
+	alibaba)
+		fail "  Check public access (publicAccess=$RDBMS_PUBLIC). cb-spider allocates the public"
+		fail "  endpoint and sets the IP whitelist to 0.0.0.0/0; the security group plays no part."
+		fail "  An allocation that failed three times rolls the instance back, so a reused"
+		fail "  instance without one is worth checking in the RDS console."
+		return 1 ;;
+	azure)
+		fail "  Check public access (publicAccess=$RDBMS_PUBLIC). cb-spider adds an AllowAll"
+		fail "  firewall rule after the create and only logs a warning if that fails - look"
+		fail "  for it under the server's Networking in the Azure portal. The security group"
+		fail "  plays no part."
+		return 1 ;;
+	gcp)
+		fail "  Check public access (publicAccess=$RDBMS_PUBLIC). cb-spider authorizes 0.0.0.0/0"
+		fail "  on the instance (Connections > Networking in the Cloud SQL console); the"
+		fail "  security group plays no part."
+		return 1 ;;
+	ncp) ;;
+	*)
 		fail "  Check public access (publicAccess=$RDBMS_PUBLIC) and the inbound rule on"
 		fail "  security group $(sg_name "$CSP") ($MATRIX_ALLOWED_CIDR)."
-		return 1
-	fi
+		return 1 ;;
+	esac
 	# On NCP the matrix's security group plays no part: Cloud DB ignores it and
 	# runs behind an ACG of its own. Two things gate the address, checked in order.
 	if [ "$RDBMS_PUBLIC" != "true" ]; then
@@ -859,7 +881,7 @@ matrix_main() {
 	assert_tls_mode "$engines" || die "TLS mode check failed. Nothing was created."
 	assert_managed_engines "$engines" || die "engine check failed. Nothing was created."
 
-	# Both CSPs need a network here, so both need two zones - there is no
+	# Every CSP needs a network here, so every one needs two zones - there is no
 	# default-VPC shortcut on either.
 	local missing=""
 	[ -n "$MATRIX_NS" ]                    || missing="$missing MATRIX_NS"
@@ -920,6 +942,7 @@ matrix_main() {
 	sub "2) preparer — cm-beetle / cb-tumblebug"
 	beetle_preflight
 	assert_connection "$CSP" || die "connection check failed. Nothing was created."
+	assert_db_zone "$CSP" || die "zone check failed. Nothing was created."
 	assert_src_passwords || die "credential check failed. Nothing was created."
 	assert_db_password "$CSP" || die "credential check failed. Nothing was created."
 	assert_db_access "$CSP" || die "access setting check failed. Nothing was created."
@@ -940,8 +963,8 @@ matrix_main() {
 	for engine in $engines; do src_stop "$engine"; done
 
 	sub "4) network — vNet with two subnets, plus a security group"
-	# Both CSPs. There is no default-VPC shortcut on the beetle path, and a managed
-	# RDBMS wants subnets in two zones on either CSP.
+	# Every CSP. There is no default-VPC shortcut on the beetle path, and a managed
+	# RDBMS wants subnets in two zones on any of them.
 	NETWORK_READY=1
 	ensure_network "$CSP" "$engines" || die "could not prepare the network."
 

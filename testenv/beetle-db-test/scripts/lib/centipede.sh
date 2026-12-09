@@ -21,7 +21,7 @@
 #
 # ── The matrix creates the target database ──────────────────────────────────
 # centipede creates a target database only for providerName "onprem"
-# (EnsureTargetDatabase in pkg/core/migration). A managed target is aws or ncp, so
+# (EnsureTargetDatabase in pkg/core/migration). A managed target is a CSP, never onprem, so
 # it does not, and that same check runs at plan time - a missing database fails
 # the plan, not the migration. That is why target_db_create (cm-beetle's logical
 # database API, lib/beetle.sh) runs first.
