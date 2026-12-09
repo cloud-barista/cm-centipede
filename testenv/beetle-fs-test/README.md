@@ -10,6 +10,9 @@ as a table.
   ---------┼---------------------------------------------------------------
   aws      │ PASS    54         2,596,664    4m12s     /home/cb-user/testdata
   ncp      │ FAIL    -          -            1m45s
+  alibaba  │ PASS    54         2,596,664    4m35s     /home/cb-user/testdata
+  azure    │ PASS    54         2,596,664    5m02s     /home/cb-user/testdata
+  gcp      │ PASS    54         2,596,664    3m58s     /home/cb-user/testdata
 ```
 
 The migration itself is **cm-centipede**, driven over its REST API, with
@@ -322,14 +325,14 @@ CLI option  >  real shell variable  >  .env  >  script default
 
 | Key | Default | What it does |
 |---|---|---|
-| `FS_CSPS` | `aws ncp` | the rows — one cell each |
+| `FS_CSPS` | `aws ncp alibaba azure gcp` | the rows — one cell each |
 | `BEETLE_URL` / `TUMBLEBUG_URL` | `:8056/beetle` / `:1323/tumblebug` | where the preparer answers |
 | `HB_BASE` / `CP_BASE` | `:8081` / `:8085` | where cm-honeybee and cm-centipede answer |
 | `BEETLE_USERNAME` / `_PASSWORD`, `TUMBLEBUG_USERNAME` / `_PASSWORD`, `CP_USER` / `CP_PASS` | `ChangeMe` | API credentials; no script default. Must be changed, empty allowed |
 | `MATRIX_NS` | `cpbfs01` | the cb-tumblebug namespace — this folder's own |
 | `MATRIX_NAME_PREFIX` | `cpbfs` | 2-6 chars; everything is `<prefix>-<csp>-<what>`, and `--cleanup` matches on it |
 | `<CSP>_REGION` | | must match the region the connection was registered under |
-| `<CSP>_ZONE` / `_ZONE2` | | both required; **`_ZONE` must be the connection's assigned zone** |
+| `<CSP>_ZONE` / `_ZONE2` | | both required; **`_ZONE` must be the connection's assigned zone**. Azure's connection has none, so the check passes: its subnets are regional and the zone only places the node — if the recommended size is not sold in that zone the create fails, and `_ZONE` 2 or 3 is the fix |
 | `<CSP>_VNET_CIDR` | | a `/16` unless `_SUBNET1_CIDR` / `_SUBNET2_CIDR` are set too |
 | `<CSP>_NODE_*` | 2 vCPU / 4 GB / 20 GB / ubuntu 22.04 | what beetle is asked to match |
 | `FS_ALLOWED_CIDR` | `0.0.0.0/0` | who may reach the node's port 22 |
