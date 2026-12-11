@@ -177,7 +177,7 @@ func (e *RsyncExecutor) executePush(ctx context.Context, source, destination Dat
 	defer e.cleanupTempKeyFile()
 
 	if destination.Filesystem != nil && destination.Filesystem.SSH != nil {
-		if err := e.ensureRemoteDir(destination.Filesystem.SSH, destination.Path); err != nil {
+		if err := e.ensureRemoteDir(ctx, destination.Filesystem.SSH, destination.Path); err != nil {
 			return fmt.Errorf("failed to prepare remote destination directory: %w", err)
 		}
 	}
@@ -220,7 +220,7 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	// auto-creates the final path component when its parent already exists,
 	// which fails outright against a blank destination root (e.g. an empty
 	// target container).
-	if err := e.ensureRemoteDir(dstSSH, destination.Path); err != nil {
+	if err := e.ensureRemoteDir(ctx, dstSSH, destination.Path); err != nil {
 		return fmt.Errorf("failed to prepare remote destination directory: %w", err)
 	}
 
@@ -278,8 +278,7 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	}
 
 	// Connect to source server
-	srcAddr := e.formatSSHAddress(srcSSH)
-	client, err := ssh.Dial("tcp", srcAddr, config)
+	client, err := e.dialSSH(ctx, srcSSH, config)
 	if err != nil {
 		return fmt.Errorf("failed to connect to source server: %w", err)
 	}
@@ -433,11 +432,52 @@ func (e *RsyncExecutor) formatSSHAddress(sshCfg *SSHConfig) string {
 	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
 }
 
+// sshConnectTimeout returns how long a connection to cfg may take to open, TCP
+// and handshake together: cfg.ConnectTimeout seconds, or the 30 s core.Dial uses
+// when it is unset. Without a bound an unreachable host is waited out for the
+// kernel's TCP timeout, about two minutes, once per connection the transfer opens.
+func sshConnectTimeout(cfg *SSHConfig) time.Duration {
+	if cfg.ConnectTimeout > 0 {
+		return time.Duration(cfg.ConnectTimeout) * time.Second
+	}
+	return 30 * time.Second
+}
+
+// dialSSH opens an SSH connection to cfg's host within sshConnectTimeout, giving
+// up early when ctx is cancelled.
+func (e *RsyncExecutor) dialSSH(ctx context.Context, cfg *SSHConfig, config *ssh.ClientConfig) (*ssh.Client, error) {
+	timeout := sshConnectTimeout(cfg)
+	addr := e.formatSSHAddress(cfg)
+
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	// The handshake is bounded by the same deadline, and cancelling ctx closes
+	// the connection under it.
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if !stop() || err != nil {
+		conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(sshConn, chans, reqs), nil
+}
+
 // ensureRemoteDir creates dirPath (and any missing parents) on the host described by
 // cfg via a short-lived SSH session. rsync's receiving side only auto-creates the
 // final path component when its parent already exists, so a blank destination root
 // (e.g. an empty target container) needs this explicit "mkdir -p" beforehand.
-func (e *RsyncExecutor) ensureRemoteDir(cfg *SSHConfig, dirPath string) error {
+func (e *RsyncExecutor) ensureRemoteDir(ctx context.Context, cfg *SSHConfig, dirPath string) error {
 	keyData, err := e.loadPrivateKeyData(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to load private key for mkdir: %w", err)
@@ -447,7 +487,7 @@ func (e *RsyncExecutor) ensureRemoteDir(cfg *SSHConfig, dirPath string) error {
 		return fmt.Errorf("failed to parse private key for mkdir: %w", err)
 	}
 
-	client, err := ssh.Dial("tcp", e.formatSSHAddress(cfg), &ssh.ClientConfig{
+	client, err := e.dialSSH(ctx, cfg, &ssh.ClientConfig{
 		User:            cfg.Username,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // TODO: Implement host key verification when system-level key management is available
@@ -550,6 +590,8 @@ func (e *RsyncExecutor) buildRemoteSSHOptions(dstSSH *SSHConfig) string {
 	// Disable strict host key checking
 	parts = append(parts, "-o StrictHostKeyChecking=no")
 	parts = append(parts, "-o UserKnownHostsFile=/dev/null")
+	// Bound the source's connection to the destination as dialSSH bounds ours.
+	parts = append(parts, fmt.Sprintf("-o ConnectTimeout=%d", int(sshConnectTimeout(dstSSH).Seconds())))
 
 	return strings.Join(parts, " ")
 }
