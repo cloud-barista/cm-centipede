@@ -17,11 +17,11 @@
 #                             while every migration handler starts by reading the
 #                             namespace and fails without it.
 #   connection lookup         the connection catalogue is tumblebug's own.
-#   engine version lists      beetle's /recommendation/middleware/rdbms/capability
-#                             calls GetRDBMSCapability(connectionName), and the
-#                             client inside pins dbEngine to "mysql"
-#                             (pkg/client/tumblebug/rdbms.go). mariadb's version
-#                             list cannot come out of that path.
+#   engine version lists      tumblebug's /rdbms/capability, with the engine
+#                             named. beetle's own capability endpoint takes a
+#                             dbEngine as well, but fills in "mysql" when it is
+#                             left out (pkg/client/tumblebug/rdbms.go), so the
+#                             engine has to be stated either way.
 #
 # cb-tumblebug also exposes /ns/{ns}/resources/vNet and friends, and reaching for
 # those would be easy. It is not done: that deletes around the back of the
@@ -57,7 +57,7 @@
 #     before v0.13.10, columns whose instance sets require_secure_transport=ON
 #     cannot have a logical database created at all — see
 #     explain_insecure_transport.
-#   - Both CSPs need a network. beetle creates a vNet with two subnets in two
+#   - Every CSP needs a network. beetle creates a vNet with two subnets in two
 #     zones plus a security group; there is no default-VPC shortcut on either.
 
 if [ -n "${MATRIX_BEETLE_SH:-}" ]; then return 0; fi
@@ -389,6 +389,79 @@ _assert_ncp_password() {
 	return 1
 }
 
+# _char_classes PASS — how many of upper case, lower case, digits and anything
+#   else the password holds. Azure and Alibaba both want three of the four.
+_char_classes() {
+	local n=0
+	printf '%s' "$1" | grep -q '[A-Z]'        && n=$((n + 1))
+	printf '%s' "$1" | grep -q '[a-z]'        && n=$((n + 1))
+	printf '%s' "$1" | grep -q '[0-9]'        && n=$((n + 1))
+	printf '%s' "$1" | grep -q '[^A-Za-z0-9]' && n=$((n + 1))
+	printf '%s' "$n"
+}
+
+# _assert_alibaba_password PASS — ApsaraDB RDS's rules (cb-tumblebug
+#   assets/rdbmsinfo.yaml, adminUserPasswordRequirement). Alibaba reports a
+#   violation only when the instance is created.
+#     - 8 to 32 characters
+#     - only letters, digits and  ! @ # $ % ^ & * ( ) _ + - =
+#     - at least three of: upper case, lower case, digits, special characters
+_assert_alibaba_password() {
+	local p="$1" bad=""
+	[ "${#p}" -ge 8 ] && [ "${#p}" -le 32 ] || bad="$bad\n    - must be 8 to 32 characters (it is ${#p})"
+	printf '%s' "$p" | grep -q '[^A-Za-z0-9!@#$%^&*()_+=-]' \
+		&& bad="$bad\n    - may hold only letters, digits and ! @ # \$ % ^ & * ( ) _ + - ="
+	[ "$(_char_classes "$p")" -ge 3 ] \
+		|| bad="$bad\n    - needs three of: upper case, lower case, digits, special characters"
+	[ -z "$bad" ] && return 0
+	fail "ALIBABA_DB_PASSWORD does not satisfy Alibaba's rules:"
+	printf '%b\n' "$bad" >&2
+	fail "  Example: Cent1pede_2024"
+	return 1
+}
+
+# _assert_azure_password PASS USER — Azure Database for MySQL's rules. Azure
+#   reports a violation only when the server is created.
+#     - 8 to 128 characters
+#     - at least three of: upper case, lower case, digits, special characters
+#     - must not contain the admin login
+_assert_azure_password() {
+	local p="$1" user="$2" bad=""
+	[ "${#p}" -ge 8 ] && [ "${#p}" -le 128 ] || bad="$bad\n    - must be 8 to 128 characters (it is ${#p})"
+	[ "$(_char_classes "$p")" -ge 3 ] \
+		|| bad="$bad\n    - needs three of: upper case, lower case, digits, special characters"
+	if [ -n "$user" ] && printf '%s' "$p" | grep -qiF "$user"; then
+		bad="$bad\n    - must not contain the admin login ($user)"
+	fi
+	[ -z "$bad" ] && return 0
+	fail "AZURE_DB_PASSWORD does not satisfy Azure's rules:"
+	printf '%b\n' "$bad" >&2
+	fail "  Example: Cent1pede_2024"
+	return 1
+}
+
+# assert_db_admin_user CSP — admin logins the CSP refuses. cb-tumblebug checks
+#   "admin" itself (assets/rdbmsinfo.yaml), but only at create time, after the
+#   network has been made; Azure's own list is longer.
+assert_db_admin_user() {
+	local csp user reserved r
+	csp="$(lower "$1")"
+	user="$(lower "$(csp_env "$csp" DB_ADMIN_USERNAME)")"
+	[ -n "$user" ] || return 0
+	case "$csp" in
+	azure)   reserved="admin administrator root guest public sa azure_superuser azure_pg_admin" ;;
+	alibaba) reserved="admin" ;;
+	*)       return 0 ;;
+	esac
+	for r in $reserved; do
+		[ "$user" = "$r" ] || continue
+		fail "$(upper "$csp")_DB_ADMIN_USERNAME='$user' is reserved on $(upper "$csp")."
+		fail "  Reserved: $reserved"
+		return 1
+	done
+	return 0
+}
+
 # assert_src_passwords — the source accounts cannot be passwordless: the
 #   container would refuse to initialise, and honeybee could not log in.
 assert_src_passwords() {
@@ -414,7 +487,12 @@ assert_db_password() {
 		fail "  instance this run creates, and it cannot be read back from the CSP afterwards."
 		return 1
 	fi
-	[ "$csp" = "ncp" ] && { _assert_ncp_password "$pass" || return 1; }
+	case "$csp" in
+	ncp)     _assert_ncp_password "$pass" || return 1 ;;
+	alibaba) _assert_alibaba_password "$pass" || return 1 ;;
+	azure)   _assert_azure_password "$pass" "$(csp_env "$csp" DB_ADMIN_USERNAME)" || return 1 ;;
+	esac
+	assert_db_admin_user "$csp" || return 1
 	return 0
 }
 
@@ -434,21 +512,43 @@ db_acg_open() {
 	csp_env_bool "$1" DB_ACG_ALLOW_ALL_INBOUND true
 }
 
-# assert_db_access CSP — before anything is created.
-#   cb-spider v0.13.16+ refuses an NCP create with PublicAccess=true (NCP has no
-#   API to issue a public domain), and cm-beetle's migration API passes it through
-#   unchecked, so without this the refusal arrives only once the create request
-#   has gone out.
+# assert_db_access CSP — before anything is created. cm-beetle's migration API
+#   passes publicAccess through unchecked, so each refusal below would otherwise
+#   arrive only once the create request has gone out.
+#
+#   ncp    true is refused: cb-spider v0.13.16+ rejects an NCP Cloud DB create
+#          with it (NCP has no API to issue a public domain).
+#   azure  false is refused: the matrix host connects from outside the VNet, and
+#          cb-spider would delegate the first subnet to Azure MySQL and never
+#          undo it.
+#   gcp    false is refused: the matrix host connects from outside the VPC, and
+#          a private Cloud SQL instance needs Service Networking peering, which
+#          cb-spider does not create.
 assert_db_access() {
-	[ "$(lower "$1")" = "ncp" ] || return 0
-	if [ "$(db_public_access "$1")" = "true" ]; then
+	case "$(lower "$1")" in
+	ncp)
+		[ "$(db_public_access "$1")" = "true" ] || return 0
 		fail "NCP_DB_PUBLIC_ACCESS=true cannot be used."
 		fail "  cb-spider refuses an NCP Cloud DB create with publicAccess=true - NCP has no"
 		fail "  API to issue a public domain. Set it to false in ${ENV_FILE:-.env}."
 		fail "  Outside access comes from the console's public domain (the run stops for"
 		fail "  it) plus NCP_DB_ACG_ALLOW_ALL_INBOUND=true for the ACG inbound rule."
-		return 1
-	fi
+		return 1 ;;
+	azure)
+		[ "$(db_public_access "$1")" = "false" ] || return 0
+		fail "AZURE_DB_PUBLIC_ACCESS=false cannot be used."
+		fail "  This host reaches the server from outside the VNet, and cb-spider would"
+		fail "  delegate the first subnet to Azure MySQL and never undo it. Set it to true"
+		fail "  in ${ENV_FILE:-.env}; cb-spider then adds an AllowAll firewall rule."
+		return 1 ;;
+	gcp)
+		[ "$(db_public_access "$1")" = "false" ] || return 0
+		fail "GCP_DB_PUBLIC_ACCESS=false cannot be used."
+		fail "  This host reaches the instance from outside the VPC, and a private Cloud SQL"
+		fail "  instance needs Service Networking peering, which cb-spider does not create."
+		fail "  Set it to true in ${ENV_FILE:-.env}; cb-spider then authorizes 0.0.0.0/0."
+		return 1 ;;
+	esac
 	return 0
 }
 
@@ -531,6 +631,42 @@ assert_connection() {
 	return 1
 }
 
+# assert_db_zone CSP — Alibaba only: the instance has to land in the first
+#   subnet's zone.
+#
+#   cb-spider's Alibaba driver sends the connection's zone as the RDS ZoneId and
+#   the first subnet as its VSwitchId (alibaba/resources/RDBMSHandler.go), and
+#   compares neither with the other. A vSwitch in another zone is refused by
+#   Alibaba only once the create has gone out. Other CSPs place a managed
+#   database by region, or take the subnets as a set, so nothing is checked
+#   for them.
+#
+#   Anything unreadable here returns 0: a check that cannot run must not be a
+#   check that blocks.
+assert_db_zone() {
+	local csp conn zone assigned
+	csp="$(lower "$1")"
+	[ "$csp" = "alibaba" ] || return 0
+
+	conn="$(connection_name "$csp")"
+	zone="$(csp_env "$csp" ZONE)"
+	[ -n "$zone" ] || return 0
+
+	tb_get "/connConfig/$(urlq "$conn")" || return 0
+	assigned="$(printf '%s' "$BT_BODY" | jq -r '.regionZoneInfo.assignedZone // empty' 2>/dev/null || true)"
+	[ -n "$assigned" ] || return 0
+	[ "$(lower "$assigned")" = "$(lower "$zone")" ] && return 0
+
+	fail "the instance would go in ${assigned} (connection ${conn}'s zone), but the first"
+	fail "  subnet - the vSwitch cb-spider hands it - is in ${zone}. Alibaba refuses an RDS"
+	fail "  instance whose vSwitch is in another zone. Swap the two zones:"
+	fail "    $(upper "$csp")_ZONE=${assigned}"
+	fail "    $(upper "$csp")_ZONE2=${zone}"
+	fail "  A vNet that already exists keeps the zones it was built with, so remove it too:"
+	fail "    ./scripts/${csp}-db-matrix.sh --cleanup"
+	return 1
+}
+
 ensure_namespace() {
 	local body
 	if tb_get "/ns/$(urlq "$MATRIX_NS")" >/dev/null 2>&1; then
@@ -561,11 +697,17 @@ ensure_namespace() {
 # NCP PostgreSQL exists and beetle simply cannot ask for it yet.
 MATRIX_ENGINES_AWS="mysql mariadb postgresql"   # DocumentDB has no public endpoint, so no mongodb
 MATRIX_ENGINES_NCP="mysql postgresql mongodb"   # no managed MariaDB
+MATRIX_ENGINES_ALIBABA="mysql mariadb postgresql mongodb"
+MATRIX_ENGINES_AZURE="mysql postgresql"         # MariaDB retired 2025-09-19; Cosmos DB vCore is not MongoDB
+MATRIX_ENGINES_GCP="mysql postgresql"           # no managed MariaDB or MongoDB
 
 # Overridable from .env so a newly-supported engine can be tried without patching
 # this file. Promote the value here once it is confirmed.
 BEETLE_ENGINES_AWS="${BEETLE_ENGINES_AWS:-mysql mariadb}"
 BEETLE_ENGINES_NCP="${BEETLE_ENGINES_NCP:-mysql}"
+BEETLE_ENGINES_ALIBABA="${BEETLE_ENGINES_ALIBABA:-mysql mariadb}"
+BEETLE_ENGINES_AZURE="${BEETLE_ENGINES_AZURE:-mysql}"
+BEETLE_ENGINES_GCP="${BEETLE_ENGINES_GCP:-mysql}"
 
 csp_engines() {
 	local n="MATRIX_ENGINES_$(upper "$1")"
@@ -595,9 +737,9 @@ assert_engine_known() {
 	if _in_list "$engine" "$(csp_engines "$csp")"; then
 		# The CSP sells it; beetle cannot ask for it yet.
 		fail "cm-beetle cannot create '$engine' on $(upper "$csp") yet."
-		fail "  Its managed-RDBMS model declares dbEngine as enums:\"mysql,mariadb\", and for"
-		fail "  anything else it returns a mysql recommendation instead of an error"
-		fail "  (pkg/core/recommendation/rdbms.go), so the wrong engine would be built."
+		fail "  Its managed-RDBMS model declares dbEngine as enums:\"mysql,mariadb\", and the"
+		fail "  support matrix its recommendation reads from cb-tumblebug lists no other"
+		fail "  engine, so beetle refuses it (pkg/core/recommendation/rdbms.go)."
 		fail "  Creatable on $(upper "$csp") today: $(beetle_engines "$csp")"
 		fail "  If beetle has since gained it, widen BEETLE_ENGINES_$(upper "$csp") in ${ENV_FILE:-.env}."
 		fail "  Drop it from $(upper "$csp")_ENGINES."
@@ -612,7 +754,20 @@ assert_engine_known() {
 		fail "  and EC2 self-hosting is out of scope. Run it on NCP." ;;
 	ncp:mariadb)
 		fail "NCP has no managed MariaDB (self-hosted on a server only)."
-		fail "  mariadb columns run on AWS only." ;;
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	azure:mariadb)
+		fail "Azure has no managed MariaDB: Azure Database for MariaDB was retired on 2025-09-19."
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	azure:mongodb)
+		fail "Azure has no managed MongoDB this matrix can use."
+		fail "  Cosmos DB for MongoDB (vCore) speaks the protocol but is not MongoDB, and"
+		fail "  cm-beetle cannot create it. Run mongodb elsewhere." ;;
+	gcp:mariadb)
+		fail "GCP has no managed MariaDB (Cloud SQL offers MySQL, PostgreSQL and SQL Server)."
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	gcp:mongodb)
+		fail "GCP has no managed MongoDB (Cloud SQL offers MySQL, PostgreSQL and SQL Server)."
+		fail "  Run mongodb elsewhere." ;;
 	*)
 		fail "unknown engine '$engine' ($csp). This CSP offers: $(csp_engines "$csp")" ;;
 	esac
@@ -634,7 +789,9 @@ engine_port() {
 # Supported-version lookup
 # ---------------------------------------------------------------------------
 # Asked of cb-tumblebug with the engine stated. beetle's own capability endpoint
-# pins dbEngine to mysql, so mariadb's list cannot come out of it.
+# takes a dbEngine too, but fills in mysql when it is left out, so the engine has
+# to be named either way; asking cb-tumblebug directly is what this has always
+# done.
 
 # rdbms_supported_versions CSP ENGINE — one per line, version-sorted. Cached per run.
 #
@@ -684,8 +841,27 @@ _version_offered() {
 #   cm-beetle does not error on a version it cannot offer: selectEngineVersion
 #   attaches a warning and returns a different one from the supported list
 #   (preferred -> supported[0]) with a 200. So it is stopped here.
+#
+#   Azure MySQL is narrower than its catalogue. cb-spider's Azure driver maps
+#   "5.7" to 5.7 and "8.0" / "8.0.21" to 8.0.21, and every other string to
+#   8.0.21 as well - without an error or a warning
+#   (azure/resources/RDBMSHandler.go). The catalogue lists 8.4 and 9.5 too, so
+#   a column asked for as 8.4 would be built as 8.0.21 and recorded as 8.4.
+#   Those are refused before the catalogue is even read.
 assert_target_versions() {
 	local csp="$1" engine="$2" wanted="$3" available missing="" v
+	if [ "$(lower "$csp")" = "azure" ] && [ "$(lower "$engine")" = "mysql" ]; then
+		for v in $wanted; do
+			case "$v" in 5.7|8.0|8.0.21) ;; *) missing="${missing:+$missing }$v" ;; esac
+		done
+		if [ -n "$missing" ]; then
+			fail "azure mysql: target versions cb-spider cannot build as asked — $missing"
+			fail "  cb-spider creates every version other than 5.7 as 8.0.21, without saying so."
+			fail "  Use 5.7 or 8.0.21 (8.0 also means 8.0.21) in AZURE_MYSQL_DST_VERSIONS."
+			fail "  Nothing was created."
+			return 1
+		fi
+	fi
 	available="$(rdbms_supported_versions "$csp" "$engine")"
 
 	if [ -z "$available" ]; then
@@ -714,8 +890,8 @@ assert_target_versions() {
 # ---------------------------------------------------------------------------
 # Network — vNet with two subnets, plus a security group.
 #
-#   Both CSPs. There is no default-VPC shortcut here, and a managed RDBMS wants
-#   subnets in two zones on either CSP.
+#   Every CSP. There is no default-VPC shortcut here, and a managed RDBMS wants
+#   subnets in two zones on any of them.
 # ---------------------------------------------------------------------------
 NET_VNET_ID=""; NET_SUBNET_IDS=""; NET_SG_ID=""; NET_VNET_STATUS=""
 
@@ -1134,8 +1310,9 @@ recommend_rdbms() {
 	got_engine="$(printf '%s' "$result" | jq -r '.targetRDBMSInstances[0].dbEngine // empty')"
 	if [ "$(lower "$got_engine")" != "$(lower "$engine")" ]; then
 		fail "beetle recommended '$got_engine' for a request for '$engine' ($csp)."
-		fail "  It is documented fallback behaviour, but building a different engine than"
-		fail "  the one asked for makes a test resource that answers the wrong question."
+		fail "  cm-beetle v0.6.x refuses an unsupported engine instead of substituting one,"
+		fail "  so this answer is unexpected - but building a different engine than the one"
+		fail "  asked for makes a test resource that answers the wrong question."
 		fail "  Nothing was created."
 		return 1
 	fi
@@ -1385,7 +1562,7 @@ delete_rdbms() {
 #   a database-level difference as a warning.
 #
 #   This step exists because centipede does not create the target database: it
-#   does so only for providerName "onprem", and a managed target is aws or ncp.
+#   does so only for providerName "onprem", and a managed target is a CSP.
 #   That check also runs at POST /plans/target, so a missing database fails the
 #   plan, not the migration.
 # ---------------------------------------------------------------------------

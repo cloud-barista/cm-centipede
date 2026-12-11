@@ -341,7 +341,7 @@ src_inject_ssh_key() {
 # is dropped with the client inside the source container, which keeps mongosh off
 # the host running the matrix.
 #
-# ⚠ Not reachable today: beetle cannot build a managed MongoDB on either CSP
+# ⚠ Not reachable today: beetle cannot build a managed MongoDB on any CSP
 #   (BEETLE_ENGINES_<CSP> in lib/beetle.sh). Kept for when it can.
 #
 # mongodb_drop_target "DB1 DB2 …"

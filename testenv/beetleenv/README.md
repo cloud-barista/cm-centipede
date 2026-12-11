@@ -57,10 +57,16 @@ Then come back here and continue with the quick start below.
 |---|:--:|:--:|:--:|:--:|:--:|:--:|
 | aws | ✅ | ✅ | ✅ | ✅ | ❌ | ❌ |
 | ncp | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| alibaba | ✅ | ✅ | ✅ | ✅ ¹ | ❌ | ❌ |
+| azure | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+| gcp | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ |
+
+¹ Created as a two-node HighAvailability instance — see
+[per CSP](#per-csp).
 
 Nothing in that table is hard-coded. Engine support is read from cb-tumblebug at
-runtime — `./scripts/catalog.sh <csp> engines` prints it — and the two ❌ columns
-are cm-beetle's limit, not the CSP's: its managed RDBMS API declares
+runtime — `./scripts/catalog.sh <csp> engines` prints it — and the last two ❌
+columns are cm-beetle's limit, not the CSP's: its managed RDBMS API declares
 `dbEngine` as `enums:"mysql,mariadb"`. See
 [PostgreSQL and MongoDB](#postgresql-and-mongodb).
 
@@ -91,9 +97,12 @@ cp .env.example .env && chmod 600 .env    # change every ChangeMe, fill in regio
 The namespace is created once by `up.sh` and never deleted, so a teardown can be
 followed straight by another `prepare.sh`.
 
-Swap `aws` for `ncp` and the same sequence runs against NCP — `.env.example`
-ships both, and every resource is named per CSP, so the two never touch each
-other even though they share one namespace.
+Swap `aws` for `ncp`, `alibaba`, `azure` or `gcp` and the same sequence runs
+against that CSP — `.env.example` ships a block for each, and every resource is
+named per CSP, so they never touch each other even though they share one
+namespace. All five are in `BEETLEENV_CSPS` by default, which is the list
+`up.sh`, `status.sh` and `teardown.sh all` walk; remove one there to leave it
+out.
 
 ---
 
@@ -143,7 +152,10 @@ re-sent on every call that creates a database. `preflight()` refuses to run whil
 the file is readable by anyone but its owner.
 
 There are **no CSP credentials here at all**. cb-tumblebug holds those, and
-beetleenv never sees them.
+beetleenv never sees them. That includes what a bucket needs beyond the CSP
+login: on Azure the storage account and its key — the bucket is a Blob
+container in that account, so it lives in the account's region rather than
+necessarily in `koreacentral` — and on GCP the HMAC keys.
 
 ### What a CSP needs
 
@@ -162,13 +174,23 @@ because the CSP would refuse the database an hour later.
 name beetle looks for:
 
 ```
-<csp>-<region>          aws-ap-northeast-2, ncp-kr
+<csp>-<region>          aws-ap-northeast-2, ncp-kr, alibaba-ap-northeast-2,
+                        azure-koreacentral, gcp-asia-northeast3
 ```
 
 That is not a convention beetleenv chooses. `GenerateConnectionName` in cm-beetle
 builds exactly that string and resolves nothing else, so a connection registered
 under any other name is invisible to beetle.
 `./scripts/catalog.sh <csp> connection` says whether yours resolves.
+
+**`_ZONE` has to be the connection's zone, where it has one.** cb-spider looks
+a VM's spec up in the zone the connection is assigned to, and on Alibaba it
+places the database there as well, with the first subnet as its vSwitch. The VM
+and the databases always start in the first subnet, so `prepare.sh` stops when
+the two zones disagree. `.env.example` ships matching values —
+`ap-northeast-2a` on Alibaba, `asia-northeast3-a` on GCP. Azure's connection has
+no zone, and its subnets are regional, so `1` and `2` there only decide where
+the VM is placed.
 
 **Everything else is resolved at prepare time.** Engine versions, instance
 specs, storage types and sizes, VM specs and VM images all come out of
@@ -270,7 +292,8 @@ non-zero — a CSP that cannot be used is a failure, not a warning.
 Read-only. Creates nothing.
 
 ```bash
-./scripts/catalog.sh aws rdbms           # engines, versions, specs, storage
+./scripts/catalog.sh aws rdbms           # engines, versions, specs, storage - per engine
+./scripts/catalog.sh aws rdbms --engine mariadb   # one engine only
 ./scripts/catalog.sh ncp engines         # just the engine list, one per line
 ./scripts/catalog.sh aws objectstorage   # object storage feature support
 ./scripts/catalog.sh aws vmspec          # VM specs for the source profile in .env
@@ -280,6 +303,12 @@ Read-only. Creates nothing.
 ```
 
 `--json` gives the raw payloads.
+
+`rdbms` looks each engine up separately — cm-beetle's capability endpoint
+answers for one engine, and fills in `mysql` when none is named — so every
+engine this CSP offers that cm-beetle can create gets a block of its own. An
+engine cb-tumblebug has not looked up recently can take about a minute; with
+`--engine` only that one is asked for.
 
 This is where "why did my mariadb request stop" gets answered before a prepare
 rather than after one fails.
@@ -366,7 +395,7 @@ specification. The source descriptions are built from `.env` in
 carry only the fields beetle actually reads, and a field it ignores is one that
 goes stale without anything noticing.
 
-**Check.** See [the substitution guard](#the-substitution-guard) below. This is
+**Check.** See [checks before a create](#checks-before-a-create) below. This is
 the step that makes the difference between a test environment and a surprise.
 
 **Inject.** The recommendation deliberately leaves three things empty, and all
@@ -435,41 +464,73 @@ between.
 
 ---
 
-## The substitution guard
+## Checks before a create
 
-**Asked for an engine a CSP does not have, cm-beetle answers `200 OK` with a
-different one.** From `pkg/core/recommendation/rdbms.go`:
+### Engines
+
+**Asked for an engine a CSP does not have, cm-beetle refuses — it does not
+substitute another one.** From `pkg/core/recommendation/rdbms.go`:
 
 ```go
-if targetEngine == "mariadb" && !isMariaDBSupported(desiredCsp, support, hasSupport) {
-    targetEngine = "mysql"
-    warning := fmt.Sprintf("MariaDB is not supported on CSP '%s'. ...")
+// 3. Validate that each source instance's engine is supported on the target CSP (strictly NO fallback)
+if !isDBEngineSupported(support, hasSupport, targetEngine) {
+    err := fmt.Errorf("dbEngine '%s' is not supported on CSP '%s' (supported engines: %v)", ...)
 ```
 
-An engine it does not know at all — `postgresql` today — becomes `mysql` the same
-way, a few lines above.
+The engine list it checks against is cb-tumblebug's support matrix, so MariaDB
+on NCP and `postgresql` on any CSP are both refused this way. Earlier beetle
+releases answered `200 OK` with `mysql` and a warning instead; v0.6.x does not.
 
-For a recommendation engine that is right: the caller asked for somewhere to put
-their data, and MySQL is closer than nothing. For beetleenv it is not.
-`prepare.sh aws database --engine mariadb` that quietly builds a MySQL instance
-gives cm-centipede the wrong thing to migrate, and the mistake surfaces much
-later, somewhere else.
-
-So the answer is compared against the request, and a substitution stops the run
-before anything is created:
-
-```
-[WARN]  beetle: mariadb is not supported on CSP 'aws'. Recommended MySQL as fallback ...
-[ERROR] beetle recommended 'mysql' for a requested 'mariadb' on aws.
-        That is its documented fallback, not an error on its side - but creating a
-        mysql instance when a mariadb was asked for would be the wrong test
-        resource, so nothing has been created.
-```
-
-There are two earlier checks as well, so the usual case never gets that far:
+beetleenv still checks first, because beetle's refusal arrives only at
+recommendation time, after `prepare.sh` has already created the shared network.
 `assert_engine_known` rejects an engine cm-beetle cannot build at all, and
 `assert_engine_supported` rejects one this CSP does not offer, both before the
-first resource is created.
+first resource is created:
+
+```
+[ERROR] ncp does not offer a managed mariadb.
+        Engines it does offer: mysql
+        Drop mariadb from BEETLEENV_NCP_DB_ENGINES.
+```
+
+The recommendation's engine is also compared against the request as a last
+check. With beetle refusing instead of substituting it should never fire, but
+`prepare.sh aws database --engine mariadb` that built a MySQL instance would
+give cm-centipede the wrong thing to migrate, and that mistake would only
+surface much later, somewhere else.
+
+### Per CSP
+
+Every CSP goes through the same cm-beetle calls; what differs is what its
+cb-spider driver does with the request. The parts that would fail late — or
+succeed with something other than what was asked — are refused by `up.sh` and
+`prepare.sh` before anything is created:
+
+| CSP | Refused | Because |
+|---|---|---|
+| ncp | `_DB_PUBLIC_ACCESS=true` | cb-spider refuses it — see [NCP public domains](#ncp-public-domains--ncp-db-domainsh) |
+| azure | `_DB_PUBLIC_ACCESS=false` | cb-spider delegates the first subnet — the VM's — to Azure MySQL and never removes the delegation |
+| azure | a MySQL version other than `5.7`, `8.0`, `8.0.21` | cb-spider creates any other version as `8.0.21`, without an error. The catalogue offers `8.4` and `9.5` too, so a request pinned to either would be built as `8.0.21` and recorded as asked |
+| gcp | `_DB_PUBLIC_ACCESS=false` | a private Cloud SQL instance needs Service Networking peering, which cb-spider does not create |
+| alibaba | a database when `_ZONE` is not the connection's zone | see [what a CSP needs](#what-a-csp-needs) |
+| ncp, azure, alibaba | a password or admin login the CSP rejects | the CSP reports it only at create time. The rules are in `.env.example` |
+
+Some requests are accepted but not carried out as asked:
+
+- **MariaDB on Alibaba is two nodes.** It is sold in the HighAvailability edition
+  only, so beetle recommends an HA class (`mariadb.n2.medium.2c`) and the
+  instance comes up with a standby even though beetleenv asks for a single
+  node. It is billed as two. Drop `mariadb` from `BEETLEENV_ALIBABA_DB_ENGINES`
+  to avoid it.
+- **`_DB_BACKUP_RETENTION_DAYS=0` is not "no backups" everywhere.** Azure keeps
+  7 days, Cloud SQL keeps backups on, and Alibaba keeps its default — cb-spider
+  does not apply the value there.
+
+> ⚠ With `_DB_PUBLIC_ACCESS=true`, cb-spider opens the database port to the
+> whole internet: an AllowAll firewall rule on Azure, authorized network
+> `0.0.0.0/0` on GCP, and an IP whitelist of `0.0.0.0/0` on Alibaba (set on every
+> instance, private or not). It stays open until `./scripts/teardown.sh` deletes
+> the instance. Test instances only.
 
 ---
 
@@ -810,8 +871,9 @@ the prompt for scripted teardowns.
 
 **The RDBMS delete is synchronous.** cm-beetle declares `Prefer: respond-async` on
 the infra and object storage deletes and not on that one, so the call is simply
-held open for as long as the CSP takes. Minutes on AWS, longer on NCP. It is not
-hung.
+held open for as long as the CSP takes. Minutes on AWS, longer on NCP, and about
+nine on Alibaba: it deletes asynchronously and keeps holding the vSwitch for a
+while, so cb-tumblebug waits 510 seconds before answering. It is not hung.
 
 ---
 
@@ -848,15 +910,16 @@ missing.
 
 Neither can be created through cm-beetle today.
 
-**PostgreSQL** is the near one. cb-tumblebug and cb-spider already carry it —
-`./scripts/catalog.sh ncp engines` lists it — but cm-beetle's managed RDBMS model
-declares `dbEngine` as `enums:"mysql,mariadb"` and maps anything else to mysql.
-So beetleenv refuses it explicitly:
+**PostgreSQL** is the near one. cb-spider already carries it, but cm-beetle's
+managed RDBMS model declares `dbEngine` as `enums:"mysql,mariadb"`, and the
+support matrix it reads from cb-tumblebug lists postgresql for no CSP —
+`./scripts/catalog.sh <csp> engines` shows it — so beetle refuses it. beetleenv
+refuses it first, before the shared network is created:
 
 ```
 [ERROR] engine 'postgresql' is not supported by cm-beetle yet.
-        Its managed RDBMS API declares enums:"mysql,mariadb", and a request for
-        anything else is answered with a mysql recommendation instead of an error.
+        Its managed RDBMS API declares enums:"mysql,mariadb", and its
+        recommendation refuses any other engine on every CSP.
 ```
 
 When beetle's engine list grows, `BEETLEENV_SUPPORTED_ENGINES` in

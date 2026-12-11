@@ -398,10 +398,23 @@ func validateObjectBucket(srcRef, dstRef commonmodel.ConnectionRef, srcPath, dst
 	if err != nil {
 		return nil, err
 	}
-	opt.report(fmt.Sprintf("comparing %s src · %s dst objects", commas(len(srcObjects)), commas(len(dstObjects))))
 
 	srcMap := buildObjectMap(srcObjects, srcPrefix)
 	dstMap := buildObjectMap(dstObjects, dstPrefix)
+
+	// A managed bucket is listed through cb-tumblebug, which may answer from a
+	// cached copy that predates the transfer — see tumblebugListingCacheWait.
+	// A miss is therefore listed once more, after the cache has expired, before
+	// it is reported. A complete listing needs no second look.
+	if dstRef.Source == commonmodel.ConnectionSourceBeetleObjectStorage && missesAny(srcMap, dstMap, flt) {
+		opt.report("destination listing is short; listing again past cb-tumblebug's cache")
+		time.Sleep(tumblebugListingCacheWait)
+		if dstObjects, err = dstProvider.ListObjects(dstPrefix); err != nil {
+			return nil, fmt.Errorf("list dst objects: %w", err)
+		}
+		dstMap = buildObjectMap(dstObjects, dstPrefix)
+	}
+	opt.report(fmt.Sprintf("comparing %s src · %s dst objects", commas(len(srcObjects)), commas(len(dstObjects))))
 
 	srcKeys := make([]string, 0, len(srcMap))
 	for k := range srcMap {
@@ -467,6 +480,34 @@ func validateObjectBucket(srcRef, dstRef commonmodel.ConnectionRef, srcPath, dst
 	return found.summarise(len(excluded), "object(s) excluded by the migration filter"), nil
 }
 
+// tumblebugListingCacheWait is how long validation waits before listing a
+// beetleObjectStorage destination a second time.
+//
+// cb-tumblebug answers GET /ns/{nsId}/resources/objectStorage/{osId} — the
+// listing data-mig's Tumblebug provider reads — from its own call to
+// cb-spider, and caches that call per URL for ShortDuration, 2 seconds
+// (src/core/common/client/client.go, ExecuteHttpRequest). Reading a bucket back
+// right after creating it primes that cache with the empty bucket, so a small
+// transfer validated within those 2 seconds is compared with a listing taken
+// before any object arrived, and every object reads as missing although the
+// bucket holds it. The cache key is the cb-spider URL, so nothing on this side
+// gets past it; waiting it out does. One second of margin over the 2.
+const tumblebugListingCacheWait = 3 * time.Second
+
+// missesAny reports whether a source object the migration carried is absent
+// from the destination listing — the one finding a stale listing produces.
+func missesAny(srcMap, dstMap map[string]remoteObject, flt *migrationFilter) bool {
+	for relKey, src := range srcMap {
+		if flt.excludesObject(relKey, src.size) {
+			continue
+		}
+		if _, ok := dstMap[relKey]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
 // remoteObject is one listed object, keyed in the maps below by its prefix-
 // stripped key. The full key and the size are kept because the filter judges
 // them: executor-s3.go matches on the whole key, not on the relative one.
@@ -498,10 +539,13 @@ func resolveOSLoc(ref commonmodel.ConnectionRef, path string) (datamig.StorageLo
 	return migration.ResolveObjectStorageLoc(ref, path, nil)
 }
 
-// normalizeETag strips surrounding double quotes from an ETag value.
-// MinIO and S3-compatible stores often return ETags quoted as `"abc123"`.
+// normalizeETag strips surrounding double quotes from an ETag value and folds
+// it to lower case. MinIO and S3-compatible stores often return ETags quoted as
+// `"abc123"`, and they disagree on the case of the hex digest: MinIO and S3
+// answer in lower case, Alibaba OSS in upper case. The digest is the same
+// either way, so a case difference must not read as a content mismatch.
 func normalizeETag(etag string) string {
-	return strings.Trim(etag, `"`)
+	return strings.ToLower(strings.Trim(etag, `"`))
 }
 
 // ── Cross-Storage Validation ──────────────────────────────────────────────────

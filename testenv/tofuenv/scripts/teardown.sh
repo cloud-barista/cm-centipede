@@ -3,8 +3,11 @@
 # teardown.sh — delete resources (tofu destroy)
 # ------------------------------------------------------------------------------
 #   ./scripts/teardown.sh <csp> <resource> [--engine e1,e2]
-#     aws : bucket | vm | database
-#     ncp : bucket | vm | database
+#     aws     : bucket | vm | database
+#     ncp     : bucket | vm | database
+#     alibaba : bucket | vm | database
+#     azure   : bucket | vm | database
+#     gcp     : bucket | vm | database
 #
 #   Examples:
 #     ./scripts/teardown.sh aws database
@@ -13,7 +16,9 @@
 #
 #   One engine at a time (database only):
 #     --engine destroys just the engines named; the others keep running untouched.
-#     aws: mysql | mariadb | postgresql, ncp: mysql | postgresql | mongodb.
+#     aws: mysql | mariadb | postgresql, ncp: mysql | postgresql | mongodb,
+#     alibaba: mysql | mariadb | postgresql | mongodb, azure: mysql | postgresql | mongodb,
+#     gcp: mysql | postgresql.
 #     It is a targeted destroy of those engines' own resources (see
 #     db_engine_targets in scripts/lib/db-engines.sh), not an apply of the shorter
 #     engine list: an apply would also roll any .env change into the engines that
@@ -67,6 +72,27 @@
 #       PostgreSQL/MongoDB 10 min) and does not support a timeouts block.
 #       If the wait times out the delete API call has already been sent, so
 #       simply re-running this command converges.
+#
+#   Alibaba notes:
+#     - alibaba/bucket is emptied before it is destroyed, as ncp/bucket is.
+#       alicloud_oss_bucket sets force_destroy, but the provider (2.2.0) lists
+#       only one page of up to 1000 objects per attempt and gives up after
+#       5 minutes, so a bucket holding a migration test's objects fails with
+#       409 BucketNotEmpty. gendata empties it first, all pages, no time limit.
+#     - tofu/alibaba/network is destroyed automatically once neither
+#       alibaba/vm nor alibaba/database holds state, as ncp/network is.
+#
+#   Azure notes:
+#     - azure/bucket removes only the container, blobs and all; the storage
+#       account (AZURE_S3_ACCESS_KEY) existed before and is left in place.
+#     - azure/vm and azure/database delete their resource group, and with it
+#       everything in it. There is no network module to clean up.
+#
+#   GCP notes:
+#     - gcp/bucket is NOT emptied first: google_storage_bucket sets force_destroy,
+#       so the destroy deletes the objects itself. The HMAC key is left in place.
+#     - gcp/vm deletes its own VPC with the VM. There is no network module to
+#       clean up. The project APIs are left enabled, as they were found.
 # ==============================================================================
 set -euo pipefail
 
@@ -76,15 +102,22 @@ GREEN='\033[0;32m'; RED='\033[0;31m'; CYAN='\033[0;36m'; YELLOW='\033[1;33m'; NC
 usage() {
     cat >&2 <<'EOF'
 Usage: teardown.sh <csp> <resource> [--engine e1,e2]
-  aws : bucket | vm | database
-  ncp : bucket | vm | database
+  aws     : bucket | vm | database
+  ncp     : bucket | vm | database
+  alibaba : bucket | vm | database
+  azure   : bucket | vm | database
+  gcp     : bucket | vm | database
 
   --engine (database only) destroys just the engines named; the others stay.
-    aws : mysql | mariadb | postgresql
-    ncp : mysql | postgresql | mongodb
+    aws     : mysql | mariadb | postgresql
+    ncp     : mysql | postgresql | mongodb
+    alibaba : mysql | mariadb | postgresql | mongodb
+    azure   : mysql | postgresql | mongodb
+    gcp     : mysql | postgresql
   Removing the last engine destroys the whole database module.
 
-  ncp/network is destroyed automatically once neither vm nor database remains.
+  ncp/network and alibaba/network are destroyed automatically once neither vm nor
+  database remains.
 EOF
     exit 1
 }
@@ -112,8 +145,8 @@ done
 [ -z "$CSP" ] || [ -z "$RESOURCE" ] && usage
 
 case "$CSP" in
-    aws|ncp) ;;
-    *) echo "invalid csp: $CSP (supported: aws, ncp)" >&2; usage ;;
+    aws|ncp|alibaba|azure|gcp) ;;
+    *) echo "invalid csp: $CSP (supported: aws, ncp, alibaba, azure, gcp)" >&2; usage ;;
 esac
 
 case "$RESOURCE" in
@@ -183,7 +216,7 @@ login_keys_only() {
 }
 
 # has_csp_state <module> — true when the module still holds a resource that exists at
-#   the CSP. Used to decide whether anything still needs tofu/ncp/network: a leftover
+#   the CSP. Used to decide whether anything still needs tofu/<csp>/network: a leftover
 #   random_id or generated key file lives only in state, does not sit in the VPC, and
 #   must not keep the network alive on its own.
 has_csp_state() {
@@ -219,13 +252,19 @@ drop_login_keys() {
     done <<< "$(login_key_addrs "$mod")"
 }
 
-# empty_bucket — delete every object in the NCP bucket, so the destroy can run.
+# empty_bucket — delete every object in the NCP or Alibaba bucket, so the destroy
+#   can run.
 #   ncloud_objectstorage_bucket has no force_destroy (tofu/aws/bucket sets one on
-#   aws_s3_bucket, which is why only NCP needs this), and the S3 API answers
-#   DeleteBucket with 409 BucketNotEmpty while a single object is left:
+#   aws_s3_bucket), and the S3 API answers DeleteBucket with 409 BucketNotEmpty
+#   while a single object is left:
 #     Error: DELETING ERROR
 #     operation error S3: DeleteBucket, https response error StatusCode: 409,
 #     api error BucketNotEmpty: The bucket you tried to delete is not empty.
+#   alicloud_oss_bucket does set force_destroy, but the provider deletes one page
+#   of up to 1000 objects per attempt and stops retrying after 5 minutes, so a
+#   large bucket still fails:
+#     oss: service returned error: StatusCode=409, ErrorCode=BucketNotEmpty,
+#     ErrorMessage="The bucket has objects. Please delete them first."
 #   gendata is what speaks S3 here - nothing in the runner image does - so the
 #   emptying goes through it, and it needs go on the host like gen-data.sh does.
 #   Not being able to empty the bucket is reported and then left to the destroy:
@@ -233,8 +272,13 @@ drop_login_keys() {
 #   error above says so precisely.
 empty_bucket() {
     echo -e "${CYAN}=== emptying the bucket first ===${NC}"
-    echo "  ncloud_objectstorage_bucket has no force_destroy, so NCP refuses to"
-    echo "  delete a bucket that still holds objects."
+    if [ "$CSP" = "alibaba" ]; then
+        echo "  alicloud_oss_bucket's force_destroy deletes only up to 1000 objects per"
+        echo "  attempt within 5 minutes, so a large bucket is emptied here first."
+    else
+        echo "  ncloud_objectstorage_bucket has no force_destroy, so NCP refuses to"
+        echo "  delete a bucket that still holds objects."
+    fi
     if ! command -v go >/dev/null 2>&1; then
         echo -e "${YELLOW}  go is not installed, so gendata cannot run - skipping this step.${NC}" >&2
         manual_empty_hint
@@ -250,7 +294,11 @@ empty_bucket() {
 # manual_empty_hint — what to do when the bucket could not be emptied from here.
 manual_empty_hint() {
     echo -e "${YELLOW}  If the destroy below fails with BucketNotEmpty, empty the bucket by hand${NC}" >&2
-    echo -e "${YELLOW}  (NCP console > Object Storage > the bucket > delete every object,${NC}" >&2
+    if [ "$CSP" = "alibaba" ]; then
+        echo -e "${YELLOW}  (Alibaba console > OSS > the bucket > delete every object,${NC}" >&2
+    else
+        echo -e "${YELLOW}  (NCP console > Object Storage > the bucket > delete every object,${NC}" >&2
+    fi
     echo -e "${YELLOW}  incomplete multipart uploads included) and re-run this command.${NC}" >&2
 }
 
@@ -268,6 +316,7 @@ destroy_module() {
         mkdir -p /work/.tofu-plugin-cache /work/ssh_keys
         cd "/work/'"$mod"'"
         '"$WS_INIT"'
+        . /work/scripts/lib/csp-env.sh
         tofu destroy -auto-approve '"$DESTROY_TARGETS"'
     '
 }
@@ -286,6 +335,7 @@ refresh_outputs() {
         set -a; . /work/.env; set +a
         export VAULT_ADDR=http://openbao:8200
         cd "/work/'"$mod"'"
+        . /work/scripts/lib/csp-env.sh
         tofu apply -refresh-only -auto-approve
     '
 }
@@ -369,7 +419,7 @@ fi
 # Skip a module that tracks nothing but data sources. Destroying it is a no-op that
 # still runs a full plan - and on NCP that plan reads the by-name lookups.
 if has_managed_state "$MODULE"; then
-    if [ "$CSP" = "ncp" ] && [ "$RESOURCE" = "bucket" ]; then
+    if { [ "$CSP" = "ncp" ] || [ "$CSP" = "alibaba" ]; } && [ "$RESOURCE" = "bucket" ]; then
         empty_bucket
     fi
 
@@ -421,7 +471,7 @@ if has_managed_state "$MODULE"; then
         else
             echo -e "${YELLOW}Warning: the outputs could not be refreshed and may still list $(db_cli_names "$REMOVE").${NC}" >&2
             echo "  Refresh them by hand (changes nothing):" >&2
-            echo "    docker exec -e TF_WORKSPACE=${WS_PREFIX} ${RUNNER} bash -c 'set -a; . /work/.env; set +a; export VAULT_ADDR=http://openbao:8200; cd /work/${MODULE} && tofu apply -refresh-only -auto-approve'" >&2
+            echo "    docker exec -e TF_WORKSPACE=${WS_PREFIX} ${RUNNER} bash -c 'set -a; . /work/.env; set +a; export VAULT_ADDR=http://openbao:8200; cd /work/${MODULE} && . /work/scripts/lib/csp-env.sh && tofu apply -refresh-only -auto-approve'" >&2
         fi
     fi
 else
@@ -433,34 +483,35 @@ if [ "$PARTIAL" -eq 0 ]; then
     ws_drop "$MODULE"
 fi
 
-# tofu/ncp/network is only referenced by ncp/vm and ncp/database. Once neither of
-# them holds state in this prefix, nothing needs its VPC any more, so clean it up as
-# well. Other prefixes have networks of their own and are not looked at.
-if [ "$CSP" = "ncp" ] && { [ "$RESOURCE" = "vm" ] || [ "$RESOURCE" = "database" ]; }; then
-    if has_managed_state "tofu/ncp/network"; then
-        if has_csp_state "tofu/ncp/vm" || has_csp_state "tofu/ncp/database"; then
-            echo -e "${YELLOW}Keeping ncp/network: another module still uses it.${NC}"
+# tofu/<csp>/network (ncp, alibaba) is only referenced by that CSP's vm and
+# database. Once neither of them holds state in this prefix, nothing needs its VPC
+# any more, so clean it up as well. Other prefixes have networks of their own and
+# are not looked at.
+if { [ "$CSP" = "ncp" ] || [ "$CSP" = "alibaba" ]; } && { [ "$RESOURCE" = "vm" ] || [ "$RESOURCE" = "database" ]; }; then
+    if has_managed_state "tofu/${CSP}/network"; then
+        if has_csp_state "tofu/${CSP}/vm" || has_csp_state "tofu/${CSP}/database"; then
+            echo -e "${YELLOW}Keeping ${CSP}/network: another module still uses it.${NC}"
             # Guarded with if, not `cmd && echo`: under set -e a false AND-list is the
             # statement's exit status and would end the script here.
-            if has_csp_state "tofu/ncp/vm"; then
-                echo "  - ncp/vm is still prepared"
+            if has_csp_state "tofu/${CSP}/vm"; then
+                echo "  - ${CSP}/vm is still prepared"
             fi
-            if has_csp_state "tofu/ncp/database"; then
-                echo "  - ncp/database is still prepared"
+            if has_csp_state "tofu/${CSP}/database"; then
+                echo "  - ${CSP}/database is still prepared"
             fi
         else
             echo
-            echo -e "${CYAN}=== nothing uses ncp/network any more — destroying it ===${NC}"
-            # Not fatal: the requested resource is already gone, and NCP sometimes
+            echo -e "${CYAN}=== nothing uses ${CSP}/network any more — destroying it ===${NC}"
+            # Not fatal: the requested resource is already gone, and the CSP sometimes
             # needs a moment before it lets the subnet or VPC go. The error is not
             # reported twice - the warning below says what to do about it.
-            if destroy_with_retry "tofu/ncp/network" no; then
-                ws_drop "tofu/ncp/network"
-                echo -e "${GREEN}=== deleted: ncp/network (prefix ${WS_PREFIX}) ===${NC}"
+            if destroy_with_retry "tofu/${CSP}/network" no; then
+                ws_drop "tofu/${CSP}/network"
+                echo -e "${GREEN}=== deleted: ${CSP}/network (prefix ${WS_PREFIX}) ===${NC}"
             else
-                echo -e "${YELLOW}Warning: ncp/network could not be destroyed yet.${NC}" >&2
-                echo "  NCP may still be releasing the servers. Re-run this command in a few minutes:" >&2
-                echo "    ./scripts/teardown.sh ncp ${RESOURCE}" >&2
+                echo -e "${YELLOW}Warning: ${CSP}/network could not be destroyed yet.${NC}" >&2
+                echo "  The CSP may still be releasing the servers. Re-run this command in a few minutes:" >&2
+                echo "    ./scripts/teardown.sh ${CSP} ${RESOURCE}" >&2
             fi
         fi
     fi

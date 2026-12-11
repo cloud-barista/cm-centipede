@@ -12,10 +12,10 @@
 #   that has to be asked. This is a read-only lookup and creates nothing.
 #
 # ⚠ Asked of cb-tumblebug, not of cm-beetle. beetle's own capability endpoint
-#   calls GetRDBMSCapability(connectionName) and the client inside pins dbEngine
-#   to "mysql" (pkg/client/tumblebug/rdbms.go), so mariadb's list cannot come out
-#   of it. This is one of the three places this folder addresses tumblebug
-#   directly - see the header of lib/beetle.sh.
+#   takes a dbEngine query parameter as well, but its client fills in "mysql"
+#   when none is given (pkg/client/tumblebug/rdbms.go), so the engine has to be
+#   named on either path. This is one of the three places this folder addresses
+#   tumblebug directly - see the header of lib/beetle.sh.
 #
 # ⚠ What is listed is what the CSP offers, not what cm-beetle can build. beetle
 #   creates only the engines in BEETLE_ENGINES_<CSP>, so a version listed for an
@@ -142,11 +142,21 @@ db_versions_main() {
 		printf '  %s %-11s %s\n' "$mark" "$engine" "$versions"
 		[ -n "$current" ] && printf '    %-11s (currently %s = %s)\n' "" "$key" "$current"
 
+		# Azure mysql lists versions cb-spider cannot build: it creates every one
+		# but 5.7 as 8.0.21, and the matrix refuses them (assert_target_versions).
+		# They are shown as the CSP offers them, and left out of what is written.
+		local writable="$versions"
+		if [ "$(lower "$CSP")" = "azure" ] && [ "$engine" = "mysql" ]; then
+			writable="$(printf '%s\n' $versions | grep -xE '5\.7|8\.0|8\.0\.21' | tr '\n' ' ')"
+			writable="${writable% }"
+			printf '    %-11s (cb-spider builds only 5.7 and 8.0.21 — the rest become 8.0.21)\n' ""
+		fi
+
 		# Only engines beetle can build are written back. Filling *_DST_VERSIONS for
 		# an engine that cannot be a target would put a list in .env that the matrix
 		# refuses to run.
-		if [ "$WRITE" = "1" ] && [ "$mark" != "-" ]; then
-			dv_set_env_key "$ENV_FILE" "$key" "$versions"
+		if [ "$WRITE" = "1" ] && [ "$mark" != "-" ] && [ -n "$writable" ]; then
+			dv_set_env_key "$ENV_FILE" "$key" "$writable"
 			changed=$((changed + 1))
 		fi
 	done

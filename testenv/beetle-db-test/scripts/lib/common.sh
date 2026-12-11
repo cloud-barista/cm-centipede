@@ -130,9 +130,18 @@ CP_USER CP_PASS SRC_DB_PASS DB_ROOT_PASS AWS_DB_PASSWORD NCP_DB_PASSWORD"
 # assert_no_placeholder — refuse to run while any of PLACEHOLDER_VARS is unset or
 #   still holds ChangeMe (case-insensitive, surrounding whitespace ignored).
 #   Every offender is listed at once.
+#
+#   The CSP being run adds its own <CSP>_DB_PASSWORD. AWS and NCP stay in the
+#   fixed list as they always were; the other CSPs are checked only when they
+#   run, so an .env written before their blocks existed still works for the two.
 assert_no_placeholder() {
-	local name v bad=""
-	for name in $PLACEHOLDER_VARS; do
+	local name v bad="" vars="$PLACEHOLDER_VARS" own=""
+	[ -n "${CSP:-}" ] && own="$(upper "$CSP")_DB_PASSWORD"
+	case " $(printf '%s' "$vars" | tr '\n' ' ') " in
+	*" $own "*) ;;
+	*) [ -n "$own" ] && vars="$vars $own" ;;
+	esac
+	for name in $vars; do
 		if [ -z "${!name+x}" ]; then
 			bad="$bad\n    $name  (not set)"
 			continue

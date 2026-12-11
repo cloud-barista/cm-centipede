@@ -40,6 +40,11 @@ output "login_key_name" {
   value       = ncloud_login_key.vm.key_name
 }
 
+output "ssh_port" {
+  description = "SSH port, the one inbound port the network module's ACG opens"
+  value       = 22
+}
+
 output "ssh_command" {
   description = "Ready-to-use SSH command"
   value       = "ssh -i ${local.host_key_path} ${local.ssh_user}@${ncloud_public_ip.vm.public_ip}"

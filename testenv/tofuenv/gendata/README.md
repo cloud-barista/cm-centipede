@@ -9,7 +9,7 @@ something real to migrate:
 | **filesystem** | The same dummy files transferred to a VM over SFTP |
 | **database** | The `shop_db` tables and seed data, loaded with native Go drivers |
 
-Works against **AWS** and **NCP**, selected with `--provider`.
+Works against **AWS**, **NCP**, **Alibaba Cloud**, **Azure** and **GCP**, selected with `--provider`.
 
 > gendata is a **standalone Go module**, separate from the repository root
 > module. Run go commands with `GOWORK=off` so they build against this module's
@@ -56,15 +56,20 @@ put no secrets in one.
    ```bash
    cd tofuenv
    ./scripts/up.sh
-   ./scripts/prepare.sh <aws|ncp> <bucket|vm|database>
+   ./scripts/prepare.sh <aws|ncp|alibaba|azure|gcp> <bucket|vm|database>
    ```
 
    `../scripts/gen-data.sh` reads `tofu output` through the `tofuenv-runner`
    container, so a target with no state is reported rather than guessed at.
 
 2. **`tofuenv/.env` has `VAULT_ADDR` and `VAULT_TOKEN`.** CSP access keys are *not*
-   read from `.env` — they come from OpenBao at `secret/csp/aws` or `secret/csp/ncp`,
-   because `up.sh` blanks them in `.env` after registering them.
+   read from `.env` — they come from OpenBao at `secret/csp/aws`, `secret/csp/ncp`,
+   `secret/csp/alibaba`, `secret/csp/azure` or `secret/csp/gcp`,
+   because `up.sh` blanks them in `.env` after registering them. For Azure the bucket
+   target takes `AZURE_S3_ACCESS_KEY` / `AZURE_S3_SECRET_KEY` from there - the storage
+   account's name and key, not the service principal. For GCP it takes
+   `GCP_S3_ACCESS_KEY` / `GCP_S3_SECRET_KEY` - the HMAC key Cloud Storage's
+   S3-compatible API signs with, not the service account key.
 
 3. **Go is installed** (to build the binary).
 
@@ -79,6 +84,9 @@ put no secrets in one.
 ```bash
 ./gendata --target all                            # bucket + filesystem + database (AWS)
 ./gendata --target all --provider ncp              # the same, on NCP
+./gendata --target all --provider alibaba          # the same, on Alibaba
+./gendata --target all --provider azure            # the same, on Azure
+./gendata --target all --provider gcp              # the same, on GCP
 ./gendata --target bucket                          # one target
 ./gendata --target database --engine mysql         # one engine
 ./gendata --target all --dry-run                   # generate locally, send nothing
@@ -95,7 +103,7 @@ every flag straight through, which is usually more convenient.
 | Flag | Default | Values |
 |---|---|---|
 | `--target` | `all` | `bucket`, `filesystem`, `database`, `all` |
-| `--provider` | `aws` | `aws`, `ncp` |
+| `--provider` | `aws` | `aws`, `ncp`, `alibaba`, `azure`, `gcp` |
 | `--engine` | `all` | `mysql`, `mariadb`, `postgresql`, `mongodb`, `all` |
 | `--config` | `config/config.json` | Path to the config file |
 | `--inputs-file` | — | **Required.** JSON with the connection info: a path, or `-` for stdin |
@@ -114,7 +122,7 @@ every flag straight through, which is usually more convenient.
 runs (it exists to *find* data), no manifest is written, and every object in the bucket
 is deleted. `--dry-run` alongside it reports the count without deleting anything.
 
-It exists for one caller. `ncloud_objectstorage_bucket` has no `force_destroy` — the one
+It exists for `teardown.sh`. `ncloud_objectstorage_bucket` has no `force_destroy` — the one
 `tofu/aws/bucket` sets on `aws_s3_bucket` — so NCP answers `DeleteBucket` with **409
 `BucketNotEmpty`** while a single object is left, and `../scripts/teardown.sh ncp
 bucket` cannot finish. It empties the bucket through gendata first, because gendata is
@@ -129,8 +137,13 @@ Two consequences of that job:
 
 `--target bucket` is required: naming any other target is an error rather than a no-op,
 since `--target` defaults to `all` and a silent partial cleanup would be worse than a
-refusal. AWS is not rejected — the same bucket may be reached with either CSP's
-credentials — it simply never needs this, because `force_destroy` already covers it.
+refusal. Other CSPs are not rejected — the same bucket may be reached with any CSP's
+credentials. Alibaba is the second caller: `alicloud_oss_bucket` sets `force_destroy`,
+but the provider deletes only up to 1000 objects per attempt and gives up after
+5 minutes, so `../scripts/teardown.sh alibaba bucket` empties it here first as well.
+AWS and GCP never need this, because `force_destroy` on `aws_s3_bucket` and
+`google_storage_bucket` already covers it. Neither does Azure: deleting a Blob
+container deletes the blobs in it.
 
 ### Build targets
 
@@ -149,7 +162,9 @@ make clean
 1. **Read the inputs** — `config.json` for behaviour, the `GENDATA_*` environment
    variables on top of it, and the connection info from `--inputs-file` (the
    wrapper pipes it in). Ports, `DBUser` and `DBName` left empty get gendata's
-   defaults: `3306`/`5432`/`27017`, `dbadmin`, `testdb`.
+   defaults: `3306`/`5432`/`27017`, `dbadmin`, `testdb`. `MongoUser`, when set,
+   replaces `DBUser` for MongoDB alone; empty means `DBUser`. `MongoURI`, when set,
+   is the whole MongoDB connection string and is used as is (see below).
 2. **Pre-flight capacity check** — a size that would not fit on the prepared
    volume or DB storage stops the run here. `--force` overrides it.
 3. **Pre-flight existing-data check** — if the target already holds data, gendata
@@ -218,6 +233,20 @@ server selection error: context deadline exceeded, current topology:
 altogether, which is correct for a single-node target and harmless against any other
 MongoDB reached through a hand-assembled `--inputs-file`.
 
+**Alibaba** needs it for the same reason. Its MongoDB is a real replica set, and the
+public address is allocated per member: the database module hands over the Primary's
+as `mongodb_host`, and discovery would again switch to the members' private addresses.
+A replica set there has one account, `root`, so the module also outputs
+`mongodb_username` and `../scripts/gen-data.sh` passes it as `MongoUser` — the RDS
+engines keep `DBUser`.
+
+**Azure** is the one target the URI is not assembled for. Azure DocumentDB (Cosmos DB
+for MongoDB vCore) hands out a `mongodb+srv://` connection string that requires TLS,
+which neither a host and port nor `directConnection` can express. The database module
+outputs it, admin and password filled in, as `mongodb_uri`; `../scripts/gen-data.sh`
+passes it as `MongoURI`, and gendata connects with it untouched. `MongoHost` is still
+sent - it is what says the engine is prepared - but only for the log.
+
 ---
 
 ## How much data — `.env`, then `config.json`
@@ -270,8 +299,8 @@ of one:
 
 | Target | Limit | From |
 |---|---|---|
-| filesystem | VM root volume | `TF_VAR_aws_vm_volume_size` (20 GB); NCP the vm module's `volume_size` output (`TF_VAR_ncp_vm_volume_size`, 50 GB), skipped for a VM built before it existed |
-| database | instance storage | AWS `TF_VAR_aws_db_allocated_storage` (20 GB); NCP not checked - Cloud DB storage grows by itself |
+| filesystem | VM root volume | `TF_VAR_aws_vm_volume_size` (20 GB); NCP the vm module's `volume_size` output (`TF_VAR_ncp_vm_volume_size`, 50 GB), skipped for a VM built before it existed; Alibaba the vm module's `volume_size` output (`TF_VAR_alibaba_vm_volume_size`, 40 GB); Azure the vm module's `volume_size` output (`TF_VAR_azure_vm_volume_size`, 30 GB); GCP the vm module's `volume_size` output (`TF_VAR_gcp_vm_volume_size`, 30 GB) |
+| database | instance storage | AWS `TF_VAR_aws_db_allocated_storage` (20 GB); NCP not checked - Cloud DB storage grows by itself; Alibaba the smaller of `TF_VAR_alibaba_db_allocated_storage` and `TF_VAR_alibaba_mongodb_storage` (20 GB each), since one figure covers every engine; Azure the smallest of `TF_VAR_azure_{mysql,postgres,mongodb}_storage_gb` (20 / 32 / 32 GB), for the same reason; GCP the smaller of `TF_VAR_gcp_{mysql,postgres}_storage_gb` (20 GB each) |
 
 This is not tidiness. A managed instance that fills its volume goes read-only or
 into `STORAGE_FULL`, and on both CSPs the way back is teardown and prepare
@@ -344,8 +373,9 @@ the count.
 spread over `connections` SSH connections, since one TCP connection over a long path
 caps the throughput however many requests share it. The default path is owned by
 `ubuntu`, so no sudo is needed. If the vm module exports a `data_path` output, that
-value wins — which is how NCP ends up at `/root/testdata`, since NCP images log in as
-`root`.
+value wins — which is how NCP and Alibaba end up at `/root/testdata`, since their
+images log in as `root`, Azure at `/home/azureuser/testdata`, its login account, and
+GCP at `/home/ubuntu/testdata`.
 
 **`database`** — the bulk phase. `sizeMB` is the only field expected to change
 between runs, and `.env` carries it; the rest is tuning a deployment sets once, if
@@ -409,6 +439,12 @@ splitmix64 of the file's seed and *w*, which gives:
 Files go one at a time: each is already a parallel multipart upload, and 32 of them at
 once would hold 32 × 4 × 32 MiB of part buffers. Progress is reported by bytes as they
 go, not per finished file. An SFTP transfer that fails mid-file starts that file over.
+
+**On GCS every object goes up in one PUT.** minio-go does not use multipart uploads
+against `storage.googleapis.com` (GCS does not take its streaming signature), so the
+part size and the four parallel parts do not apply there: a large file is one request,
+sent at the speed of one connection, and an upload interrupted mid-file starts that file
+over. One PUT takes up to 5 TiB, so the size itself is no problem.
 
 The manifest records them under `large` (and `largeOnly: true` for an add). Note that
 an object uploaded in parts has an ETag that is not its MD5 (`…-320` for 10 GB), and a

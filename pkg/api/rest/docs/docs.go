@@ -37,6 +37,12 @@ const docTemplate = `{
                     },
                     {
                         "type": "string",
+                        "description": "Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database",
+                        "name": "category",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
                         "description": "Inclusive lower bound on created_at (yyyy-mm-dd)",
                         "name": "dateFrom",
                         "in": "query"
@@ -147,6 +153,12 @@ const docTemplate = `{
                         "type": "string",
                         "description": "Filter by status (pending|running|completed|failed|cancelled)",
                         "name": "status",
+                        "in": "query"
+                    },
+                    {
+                        "type": "string",
+                        "description": "Filter by plan category (filesystem|objectstorage|database); a plan with file systems counts as filesystem, then object storage, then database",
+                        "name": "category",
                         "in": "query"
                     },
                     {
@@ -275,7 +287,7 @@ const docTemplate = `{
         },
         "/centipede/migration/{migrationId}/cancel": {
             "post": {
-                "description": "Signals the running migration to stop after the current item finishes. Returns 404 if the migration is not currently running.",
+                "description": "Signals the running migration to stop: the item in progress is interrupted and the remaining items are skipped. The status becomes cancelled once the transfer has stopped, so the returned migration may still show running. Returns 404 if the migration is not currently running.",
                 "produces": [
                     "application/json"
                 ],

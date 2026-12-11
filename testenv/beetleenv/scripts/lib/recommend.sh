@@ -8,18 +8,19 @@
 #   between the two.
 #
 # WHY THE GUARDS EXIST
-#   A recommendation is advice, and beetle's advice includes substitutions it
-#   makes silently. Asked for MariaDB on a CSP that has no managed MariaDB, it
-#   answers 200 with mysql and a line in `warnings`
-#   (pkg/core/recommendation/rdbms.go, "Check MariaDB support"). An engine it
-#   does not know at all - postgresql today - becomes mysql the same way.
+#   cm-beetle does not substitute engines. Asked for an engine the target CSP
+#   does not list - MariaDB on NCP, or postgresql anywhere today - it refuses the
+#   recommendation with "dbEngine '<engine>' is not supported on CSP '<csp>'"
+#   (pkg/core/recommendation/rdbms.go, "strictly NO fallback"). Earlier beetle
+#   releases answered 200 with mysql and a warning instead; v0.6.x does not.
 #
-#   For a recommendation engine that is the right behaviour: the caller asked for
-#   somewhere to put their data, and mysql is closer than nothing. For beetleenv
-#   it is not: `prepare.sh aws database --engine mariadb` that quietly builds a
-#   MySQL instance gives cm-centipede the wrong thing to migrate, and the mistake
-#   only surfaces much later. So the answer is compared against the request, and
-#   a substitution stops the run.
+#   The guards here are therefore not what stops a wrong engine - beetle does
+#   that itself. They stop it earlier and say more: assert_engine_known and
+#   assert_engine_supported run before the shared network is created, so a typo
+#   in _DB_ENGINES costs no vNet. The comparison after the recommendation stays
+#   as a last check, because `prepare.sh aws database --engine mariadb` that
+#   built a MySQL instance would give cm-centipede the wrong thing to migrate,
+#   and that mistake would only surface much later.
 # ==============================================================================
 
 if [ -n "${BEETLEENV_RECOMMEND_SH:-}" ]; then return 0; fi
@@ -29,11 +30,12 @@ BEETLEENV_RECOMMEND_SH=1
 . "$(dirname "${BASH_SOURCE[0]}")/network.sh"
 
 # The engines cm-beetle can create today. Its dbEngine field is declared
-# enums:"mysql,mariadb" and its recommendation maps anything else to mysql, so
-# an engine outside this list is refused here rather than silently substituted.
-# PostgreSQL and MongoDB are the planned additions: cb-tumblebug and cb-spider
-# already carry postgresql, and once beetle's engine list grows this constant is
-# the only line that has to change.
+# enums:"mysql,mariadb", and the support matrix it reads from cb-tumblebug lists
+# no other engine for any CSP, so beetle refuses anything else. Refusing it here
+# as well says so before the shared network is created.
+# PostgreSQL and MongoDB are the planned additions: cb-spider already carries
+# postgresql, and once beetle's engine list grows this constant is the only line
+# that has to change.
 BEETLEENV_SUPPORTED_ENGINES="mysql mariadb"
 
 # The source network beetle is told about. It never reaches a CSP - beetleenv's
@@ -90,8 +92,8 @@ assert_engine_known() {
     case "$engine" in
         postgresql|mongodb)
             die "engine '${engine}' is not supported by cm-beetle yet.
-       Its managed RDBMS API declares enums:\"mysql,mariadb\", and a request for
-       anything else is answered with a mysql recommendation instead of an error.
+       Its managed RDBMS API declares enums:\"mysql,mariadb\", and its
+       recommendation refuses any other engine on every CSP.
        Remove it from BEETLEENV_$(csp_upper "${2:-CSP}")_DB_ENGINES until beetle carries it." ;;
         *)
             die "unknown engine '${engine}'. Supported: ${BEETLEENV_SUPPORTED_ENGINES}" ;;
@@ -133,9 +135,9 @@ assert_rdbms_supported() {
 }
 
 # assert_engine_supported <csp> <engine> — the per-engine check. An empty engine
-#   list means cb-tumblebug has nothing to say, in which case beetle falls back to
-#   a static table and the run continues; the post-recommendation comparison
-#   still catches a substitution.
+#   list means cb-tumblebug has nothing to say. The run continues, and beetle's
+#   recommendation then refuses the engine itself - it treats an empty list as
+#   "nothing supported" rather than guessing.
 assert_engine_supported() {
     local csp engine engines
     csp="$(csp_lower "$1")"
@@ -176,7 +178,10 @@ assert_engine_supported() {
 #   the last word on both. ncpDBACGToAllowAllInbound goes in on NCP only - beetle
 #   rejects it anywhere else.
 #
-#   engineVersion empty means beetle picks the newest version the CSP supports.
+#   engineVersion empty means beetle chooses: AutoFillSourceRDBMSDefaults fills
+#   in 8.0 for MySQL and 10.6 for MariaDB, and selectEngineVersion takes the
+#   first catalogue version that matches it - not the newest
+#   (pkg/core/recommendation/rdbms.go).
 #   No innerDatabases: beetleenv creates the instance and nothing inside it.
 recommend_rdbms() {
     local csp="$1" engine="$2" body result got
@@ -238,17 +243,43 @@ recommend_rdbms() {
 
     print_warnings "$result"
 
-    # The substitution check. See the note at the top of this file.
+    # The last check. beetle refuses an unsupported engine rather than swapping
+    # it (see the note at the top of this file), so this should never fire - it
+    # is here so that a beetle which did swap would be caught before a create.
     got="$(printf '%s' "$result" | jq -r '.targetRDBMSInstances[0].dbEngine // empty')"
     if [ "$(csp_lower "$got")" != "$(csp_lower "$engine")" ]; then
         die "beetle recommended '${got}' for a requested '${engine}' on ${csp}.
-       That is its documented fallback, not an error on its side - but creating a
-       ${got} instance when a ${engine} was asked for would be the wrong test
-       resource, so nothing has been created.
+       cm-beetle v0.6.x refuses an unsupported engine instead of substituting
+       one, so this answer is unexpected - but creating a ${got} instance when a
+       ${engine} was asked for would be the wrong test resource, so nothing has
+       been created.
        ./scripts/catalog.sh ${csp} rdbms lists the engines ${csp} actually offers."
     fi
 
     printf '%s' "$result"
+}
+
+# assert_rdbms_version <csp> <request json> — stop a create that would build a
+#   different version than the request names.
+#
+#   Azure only. cb-spider's Azure driver maps "5.7" to 5.7 and "8.0" / "8.0.21"
+#   to 8.0.21, and every other string to 8.0.21 as well - without an error or a
+#   warning (azure/resources/RDBMSHandler.go). The live catalogue lists 8.4 and
+#   9.5 too, so a request pinned to either is recommended as asked and then built
+#   as 8.0.21, while every record calls it the version that was asked for. An
+#   unpinned request is not affected: beetle fills in 8.0, which becomes 8.0.21.
+assert_rdbms_version() {
+    local csp="$1" version
+    [ "$(csp_lower "$csp")" = "azure" ] || return 0
+
+    version="$(printf '%s' "$2" | jq -r '.targetRDBMSInstances[0].dbEngineVersion // empty')"
+    case "$version" in
+        5.7|8.0|8.0.21) return 0 ;;
+    esac
+    die "the request asks Azure for MySQL '${version:-(empty)}', but cb-spider can create only
+       5.7 and 8.0.21 there - anything else silently becomes 8.0.21.
+       Pin a version it honours:
+         BEETLEENV_AZURE_DB_SRC_ENGINE_VERSION_MYSQL=8.0.21"
 }
 
 # inject_rdbms_target <recommendation json> <csp> <name> — fill in what the

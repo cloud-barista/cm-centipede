@@ -16,14 +16,13 @@ import {
   UpdatedStamp,
 } from '@/components/ui/primitives';
 import { RunCard } from './RunCard';
-import { categoryOfSummary } from '@/components/ui/status';
 import { CATEGORIES, CATEGORY_LABEL, type Category } from '@/lib/connectionCategory';
 import { useAnchoredAccordion } from '@/hooks/useAnchoredAccordion';
 import type { MigrationSummary } from '@/types/target';
 
 const STATUSES = ['all', 'pending', 'running', 'completed', 'failed', 'cancelled'];
 
-// One empty list for "no data yet", so the visible memo is not rebuilt each render.
+// One empty list for "no data yet", so a missing page is not a new array each render.
 const NO_RUNS: MigrationSummary[] = [];
 
 const PAGE_SIZE = 10;
@@ -46,22 +45,16 @@ export function RunsPage() {
   const filter = React.useMemo(
     () => ({
       ...(status === 'all' ? {} : { status }),
+      ...(category === 'all' ? {} : { category }),
       // The Runs screen is the all-time view: Overview hands the full history
       // over to it, so the seven-day default must be switched off here.
       lastDays: 0,
     }),
-    [status],
+    [status, category],
   );
 
   const query = useMigrationsPage(filter, page, PAGE_SIZE);
   const items = query.data?.items ?? NO_RUNS;
-
-  // The category is derived from planSummary, which the server cannot filter
-  // on, so this one narrowing happens client-side over the fetched page.
-  const visible = React.useMemo(
-    () => (category === 'all' ? items : items.filter((m) => categoryOfSummary(m) === category)),
-    [items, category],
-  );
 
   const total = query.data?.total ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -105,7 +98,10 @@ export function RunsPage() {
             <span className="block mb-1 font-bold">category</span>
             <Select
               value={category}
-              onChange={(e) => setCategory(e.target.value as 'all' | Category)}
+              onChange={(e) => {
+                setCategory(e.target.value as 'all' | Category);
+                setPage(1);
+              }}
               className="w-44"
             >
               <option value="all">all</option>
@@ -127,15 +123,11 @@ export function RunsPage() {
 
       {query.isPending ? (
         <Loading />
-      ) : visible.length === 0 ? (
-        <EmptyState>
-          {items.length === 0
-            ? 'No migration matches this filter.'
-            : 'No run on this page belongs to that category.'}
-        </EmptyState>
+      ) : items.length === 0 ? (
+        <EmptyState>No migration matches this filter.</EmptyState>
       ) : (
         <div className="space-y-3">
-          {visible.map((m) => (
+          {items.map((m) => (
             <div key={m.id} ref={register(m.id)}>
               <RunCard
                 summary={m}
