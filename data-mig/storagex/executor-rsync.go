@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cloud-barista/cm-centipede/data-mig/core"
 	"github.com/cloud-barista/cm-centipede/data-mig/storagex/filter"
@@ -321,16 +322,40 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	if err := session.Start(rsyncCmd); err != nil {
 		return fmt.Errorf("rsync agent-forward: start: %w", err)
 	}
+	// The rsync runs on the source server, so cancelling ctx stops nothing by
+	// itself: signal it, then close the session and connection, which ends the
+	// read below and leaves the remote rsync failing on its next write.
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = session.Signal(ssh.SIGTERM)
+			_ = session.Close()
+			_ = client.Close()
+		case <-stopped:
+		}
+	}()
 	// Read to EOF before Wait: the session's output has to be consumed for the
 	// remote command to finish writing it.
 	moved := streamRsync(ctx, stdout, tail)
 	if err := session.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("rsync agent-forward failed: %w\nOutput: %s", err, tail.String())
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	e.reportFinal(ctx, moved, tail)
 
 	return nil
 }
+
+// rsyncWaitDelay is how long Wait keeps reading a killed rsync's pipes before
+// closing them; its ssh child can hold them open for a moment after it dies.
+const rsyncWaitDelay = 10 * time.Second
 
 // runLocal runs rsync as a local process, reporting each file it sends.
 //
@@ -338,7 +363,10 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 // it, which is the whole point. stderr is kept separately — it is where rsync
 // puts the failure, and with the streams split it would otherwise be discarded.
 func (e *RsyncExecutor) runLocal(ctx context.Context, args []string, mode string) error {
-	cmd := exec.Command("rsync", args...)
+	// CommandContext so a cancelled migration kills rsync instead of waiting it
+	// out; WaitDelay bounds the wait for its pipes once it has been killed.
+	cmd := exec.CommandContext(ctx, "rsync", args...)
+	cmd.WaitDelay = rsyncWaitDelay
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("rsync %s: open stdout: %w", mode, err)
@@ -354,6 +382,9 @@ func (e *RsyncExecutor) runLocal(ctx context.Context, args []string, mode string
 	}
 	moved := streamRsync(ctx, stdout, tail)
 	if err := cmd.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("rsync %s failed: %w\nOutput: %s", mode, err, tail.String())
 	}
 	e.reportFinal(ctx, moved, tail)

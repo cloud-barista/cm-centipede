@@ -300,7 +300,7 @@ func DeleteMigration(c echo.Context) error {
 // CancelMigration godoc
 //
 //	@Summary		Cancel a running migration
-//	@Description	Signals the running migration to stop after the current item finishes. Returns 404 if the migration is not currently running.
+//	@Description	Signals the running migration to stop: the item in progress is interrupted and the remaining items are skipped. The status becomes cancelled once the transfer has stopped, so the returned migration may still show running. Returns 404 if the migration is not currently running.
 //	@Tags			migration
 //	@Produce		json
 //	@Param			migrationId	path		string	true	"Migration ID"

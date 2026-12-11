@@ -281,7 +281,7 @@
         },
         "/centipede/migration/{migrationId}/cancel": {
             "post": {
-                "description": "Signals the running migration to stop after the current item finishes. Returns 404 if the migration is not currently running.",
+                "description": "Signals the running migration to stop: the item in progress is interrupted and the remaining items are skipped. The status becomes cancelled once the transfer has stopped, so the returned migration may still show running. Returns 404 if the migration is not currently running.",
                 "produces": [
                     "application/json"
                 ],
