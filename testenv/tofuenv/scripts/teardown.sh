@@ -74,8 +74,11 @@
 #       simply re-running this command converges.
 #
 #   Alibaba notes:
-#     - alibaba/bucket is NOT emptied first: alicloud_oss_bucket sets
-#       force_destroy, so the destroy deletes the objects itself.
+#     - alibaba/bucket is emptied before it is destroyed, as ncp/bucket is.
+#       alicloud_oss_bucket sets force_destroy, but the provider (2.2.0) lists
+#       only one page of up to 1000 objects per attempt and gives up after
+#       5 minutes, so a bucket holding a migration test's objects fails with
+#       409 BucketNotEmpty. gendata empties it first, all pages, no time limit.
 #     - tofu/alibaba/network is destroyed automatically once neither
 #       alibaba/vm nor alibaba/database holds state, as ncp/network is.
 #
@@ -249,13 +252,19 @@ drop_login_keys() {
     done <<< "$(login_key_addrs "$mod")"
 }
 
-# empty_bucket — delete every object in the NCP bucket, so the destroy can run.
+# empty_bucket — delete every object in the NCP or Alibaba bucket, so the destroy
+#   can run.
 #   ncloud_objectstorage_bucket has no force_destroy (tofu/aws/bucket sets one on
-#   aws_s3_bucket, which is why only NCP needs this), and the S3 API answers
-#   DeleteBucket with 409 BucketNotEmpty while a single object is left:
+#   aws_s3_bucket), and the S3 API answers DeleteBucket with 409 BucketNotEmpty
+#   while a single object is left:
 #     Error: DELETING ERROR
 #     operation error S3: DeleteBucket, https response error StatusCode: 409,
 #     api error BucketNotEmpty: The bucket you tried to delete is not empty.
+#   alicloud_oss_bucket does set force_destroy, but the provider deletes one page
+#   of up to 1000 objects per attempt and stops retrying after 5 minutes, so a
+#   large bucket still fails:
+#     oss: service returned error: StatusCode=409, ErrorCode=BucketNotEmpty,
+#     ErrorMessage="The bucket has objects. Please delete them first."
 #   gendata is what speaks S3 here - nothing in the runner image does - so the
 #   emptying goes through it, and it needs go on the host like gen-data.sh does.
 #   Not being able to empty the bucket is reported and then left to the destroy:
@@ -263,8 +272,13 @@ drop_login_keys() {
 #   error above says so precisely.
 empty_bucket() {
     echo -e "${CYAN}=== emptying the bucket first ===${NC}"
-    echo "  ncloud_objectstorage_bucket has no force_destroy, so NCP refuses to"
-    echo "  delete a bucket that still holds objects."
+    if [ "$CSP" = "alibaba" ]; then
+        echo "  alicloud_oss_bucket's force_destroy deletes only up to 1000 objects per"
+        echo "  attempt within 5 minutes, so a large bucket is emptied here first."
+    else
+        echo "  ncloud_objectstorage_bucket has no force_destroy, so NCP refuses to"
+        echo "  delete a bucket that still holds objects."
+    fi
     if ! command -v go >/dev/null 2>&1; then
         echo -e "${YELLOW}  go is not installed, so gendata cannot run - skipping this step.${NC}" >&2
         manual_empty_hint
@@ -280,7 +294,11 @@ empty_bucket() {
 # manual_empty_hint — what to do when the bucket could not be emptied from here.
 manual_empty_hint() {
     echo -e "${YELLOW}  If the destroy below fails with BucketNotEmpty, empty the bucket by hand${NC}" >&2
-    echo -e "${YELLOW}  (NCP console > Object Storage > the bucket > delete every object,${NC}" >&2
+    if [ "$CSP" = "alibaba" ]; then
+        echo -e "${YELLOW}  (Alibaba console > OSS > the bucket > delete every object,${NC}" >&2
+    else
+        echo -e "${YELLOW}  (NCP console > Object Storage > the bucket > delete every object,${NC}" >&2
+    fi
     echo -e "${YELLOW}  incomplete multipart uploads included) and re-run this command.${NC}" >&2
 }
 
@@ -401,7 +419,7 @@ fi
 # Skip a module that tracks nothing but data sources. Destroying it is a no-op that
 # still runs a full plan - and on NCP that plan reads the by-name lookups.
 if has_managed_state "$MODULE"; then
-    if [ "$CSP" = "ncp" ] && [ "$RESOURCE" = "bucket" ]; then
+    if { [ "$CSP" = "ncp" ] || [ "$CSP" = "alibaba" ]; } && [ "$RESOURCE" = "bucket" ]; then
         empty_bucket
     fi
 

@@ -1166,9 +1166,18 @@ fails — you are told so and the destroy still runs: an empty bucket goes eithe
 If it comes back with `BucketNotEmpty`, empty the bucket in the console (incomplete
 multipart uploads included) and run the command again.
 
-**`alibaba bucket` is not emptied first.** `tofu/alibaba/bucket` sets `force_destroy`
-on `alicloud_oss_bucket`, as AWS does, so the destroy deletes the objects itself and no
-go is needed.
+**`alibaba bucket` is emptied first too.** `tofu/alibaba/bucket` sets `force_destroy`
+on `alicloud_oss_bucket`, but the provider (2.2.0) deletes only one page of up to 1000
+objects per attempt and gives up after 5 minutes, so a bucket a migration test filled
+still fails:
+
+```
+oss: service returned error: StatusCode=409, ErrorCode=BucketNotEmpty,
+ErrorMessage="The bucket has objects. Please delete them first."
+```
+
+So the script runs `./scripts/gen-data.sh --provider alibaba --target bucket --cleanup`
+before the destroy, exactly as for NCP, with the same need for go and the same fallback.
 
 **`azure bucket` deletes the container, not the storage account.** The container goes with
 every blob in it, so nothing has to be emptied first. The storage account

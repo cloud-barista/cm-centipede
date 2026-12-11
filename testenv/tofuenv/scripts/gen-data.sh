@@ -27,8 +27,9 @@
 #          dataset already there; --large-file-mb / --large-files override .env)
 #     ./scripts/gen-data.sh --provider ncp --target bucket --cleanup
 #         (the reverse: empties the whole bucket instead of filling it. NCP has no
-#          force_destroy on its bucket resource, so teardown.sh runs this before
-#          destroying ncp/bucket - see gendata/README.md)
+#          force_destroy on its bucket resource and Alibaba's force_destroy gives up
+#          on a large bucket, so teardown.sh runs this before destroying ncp/bucket
+#          and alibaba/bucket - see gendata/README.md)
 #     ./scripts/gen-data.sh -h                                 # the full gendata option list
 #
 #   How it works:

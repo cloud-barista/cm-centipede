@@ -122,7 +122,7 @@ every flag straight through, which is usually more convenient.
 runs (it exists to *find* data), no manifest is written, and every object in the bucket
 is deleted. `--dry-run` alongside it reports the count without deleting anything.
 
-It exists for one caller. `ncloud_objectstorage_bucket` has no `force_destroy` — the one
+It exists for `teardown.sh`. `ncloud_objectstorage_bucket` has no `force_destroy` — the one
 `tofu/aws/bucket` sets on `aws_s3_bucket` — so NCP answers `DeleteBucket` with **409
 `BucketNotEmpty`** while a single object is left, and `../scripts/teardown.sh ncp
 bucket` cannot finish. It empties the bucket through gendata first, because gendata is
@@ -137,10 +137,13 @@ Two consequences of that job:
 
 `--target bucket` is required: naming any other target is an error rather than a no-op,
 since `--target` defaults to `all` and a silent partial cleanup would be worse than a
-refusal. AWS and Alibaba are not rejected — the same bucket may be reached with any
-CSP's credentials — they simply never need this, because `force_destroy` on
-`aws_s3_bucket`, `alicloud_oss_bucket` and `google_storage_bucket` already covers it.
-Neither does Azure: deleting a Blob container deletes the blobs in it.
+refusal. Other CSPs are not rejected — the same bucket may be reached with any CSP's
+credentials. Alibaba is the second caller: `alicloud_oss_bucket` sets `force_destroy`,
+but the provider deletes only up to 1000 objects per attempt and gives up after
+5 minutes, so `../scripts/teardown.sh alibaba bucket` empties it here first as well.
+AWS and GCP never need this, because `force_destroy` on `aws_s3_bucket` and
+`google_storage_bucket` already covers it. Neither does Azure: deleting a Blob
+container deletes the blobs in it.
 
 ### Build targets
 
