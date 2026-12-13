@@ -117,6 +117,29 @@ db_versions_main() {
 		while IFS= read -r hint; do info "  $hint"; done \
 			<<< "$(aws_full_list_hint mariadb "$region")"
 	fi
+	if [ "$(lower "$CSP")" = "alibaba" ]; then
+		info "Listed for zone $(csp_env alibaba ZONE) and the edition each engine is created with:"
+		info "  mysql $(alibaba_category mysql), mariadb $(alibaba_category mariadb), postgresql $(alibaba_category postgresql)"
+		info "  mongodb: a replica set of $(alibaba_mongodb_nodes) nodes on $(alibaba_mongodb_storage_type), from the Alibaba Cloud CLI"
+		info "  (the provider has no MongoDB catalogue)."
+	fi
+	if [ "$(lower "$CSP")" = "azure" ]; then
+		info "Read from the ARM REST API (read-only) for region $(csp_env azure REGION): azurerm has no catalogue."
+		info "  mysql: what the region sells that azurerm accepts (5.7, 8.0.21, 8.4)."
+		info "  mongodb: Azure has no API listing vCore versions; these are what azurerm"
+		info "  accepts (5.0-8.0), shown only when the region sells vCore at all."
+		local azerr
+		azerr="$(_versions_json azure | jq -r '.azure_error.value // ""')"
+		[ -n "$azerr" ] && warn "  $azerr"
+	fi
+	if [ "$(lower "$CSP")" = "gcp" ]; then
+		info "Read from the Cloud SQL Admin REST API (read-only): google has no catalogue."
+		info "  The versions any Cloud SQL flag applies to, written as .env takes them"
+		info "  (MYSQL_8_4 -> 8.4, POSTGRES_16 -> 16). Major lines (8.0, 8.4) are what to use."
+		local gcperr
+		gcperr="$(_versions_json gcp | jq -r '.gcp_error.value // ""')"
+		[ -n "$gcperr" ] && warn "  $gcperr"
+	fi
 
 	for engine in $engines; do
 		mark=" "
@@ -129,6 +152,9 @@ db_versions_main() {
 
 		if [ -z "$versions" ]; then
 			fail "$mark $(printf '%-11s' "$engine") could not read the supported versions — check that credentials are registered (./scripts/up.sh)."
+			if [ "$(lower "$CSP")" = "alibaba" ] && [ "$engine" = "mongodb" ]; then
+				fail "    $(_versions_json alibaba | jq -r '.mongodb_error.value // ""')"
+			fi
 			missing=$((missing + 1))
 			continue
 		fi

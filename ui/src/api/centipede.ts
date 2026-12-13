@@ -4,6 +4,7 @@
 import { arr, http } from './http';
 import type { ConnectionRef, DBMSFilter, FileSystemFilter, ObjectStorageFilter, Strategy } from '@/types/common';
 import type { SourceDataMigrationModel } from '@/types/source';
+import type { Category } from '@/lib/connectionCategory';
 import type {
   CreateMigrationReq,
   ListResponse,
@@ -68,6 +69,7 @@ export interface TargetPlanReq {
  */
 export interface MigrationListFilter {
   status?: string;
+  category?: Category;
   dateFrom?: string;
   dateTo?: string;
   lastDays?: number;
@@ -77,6 +79,7 @@ function listParams(f?: MigrationListFilter): Record<string, string> {
   const p: Record<string, string> = {};
   if (!f) return p;
   if (f.status) p.status = f.status;
+  if (f.category) p.category = f.category;
   if (f.lastDays !== undefined) p.lastDays = String(f.lastDays);
   if (f.dateFrom) p.dateFrom = f.dateFrom;
   if (f.dateTo) p.dateTo = f.dateTo;

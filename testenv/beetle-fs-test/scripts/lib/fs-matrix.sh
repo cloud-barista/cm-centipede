@@ -626,7 +626,7 @@ matrix_defaults() {
 
 	# The one axis. ${VAR-default}, not ${VAR:-default}: an axis someone
 	# deliberately emptied has to stay empty so the check can say so.
-	FS_CSPS="${FS_CSPS-aws ncp}"
+	FS_CSPS="${FS_CSPS-aws ncp alibaba azure gcp}"
 
 	# The source container
 	FS_SRC_SSH_PORT="${FS_SRC_SSH_PORT:-34922}"

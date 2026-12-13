@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/cloud-barista/cm-centipede/data-mig/core"
 	"github.com/cloud-barista/cm-centipede/data-mig/storagex/filter"
@@ -176,7 +177,7 @@ func (e *RsyncExecutor) executePush(ctx context.Context, source, destination Dat
 	defer e.cleanupTempKeyFile()
 
 	if destination.Filesystem != nil && destination.Filesystem.SSH != nil {
-		if err := e.ensureRemoteDir(destination.Filesystem.SSH, destination.Path); err != nil {
+		if err := e.ensureRemoteDir(ctx, destination.Filesystem.SSH, destination.Path); err != nil {
 			return fmt.Errorf("failed to prepare remote destination directory: %w", err)
 		}
 	}
@@ -219,7 +220,7 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	// auto-creates the final path component when its parent already exists,
 	// which fails outright against a blank destination root (e.g. an empty
 	// target container).
-	if err := e.ensureRemoteDir(dstSSH, destination.Path); err != nil {
+	if err := e.ensureRemoteDir(ctx, dstSSH, destination.Path); err != nil {
 		return fmt.Errorf("failed to prepare remote destination directory: %w", err)
 	}
 
@@ -277,8 +278,7 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	}
 
 	// Connect to source server
-	srcAddr := e.formatSSHAddress(srcSSH)
-	client, err := ssh.Dial("tcp", srcAddr, config)
+	client, err := e.dialSSH(ctx, srcSSH, config)
 	if err != nil {
 		return fmt.Errorf("failed to connect to source server: %w", err)
 	}
@@ -321,16 +321,40 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 	if err := session.Start(rsyncCmd); err != nil {
 		return fmt.Errorf("rsync agent-forward: start: %w", err)
 	}
+	// The rsync runs on the source server, so cancelling ctx stops nothing by
+	// itself: signal it, then close the session and connection, which ends the
+	// read below and leaves the remote rsync failing on its next write.
+	stopped := make(chan struct{})
+	defer close(stopped)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = session.Signal(ssh.SIGTERM)
+			_ = session.Close()
+			_ = client.Close()
+		case <-stopped:
+		}
+	}()
 	// Read to EOF before Wait: the session's output has to be consumed for the
 	// remote command to finish writing it.
 	moved := streamRsync(ctx, stdout, tail)
 	if err := session.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("rsync agent-forward failed: %w\nOutput: %s", err, tail.String())
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
 	}
 	e.reportFinal(ctx, moved, tail)
 
 	return nil
 }
+
+// rsyncWaitDelay is how long Wait keeps reading a killed rsync's pipes before
+// closing them; its ssh child can hold them open for a moment after it dies.
+const rsyncWaitDelay = 10 * time.Second
 
 // runLocal runs rsync as a local process, reporting each file it sends.
 //
@@ -338,7 +362,10 @@ func (e *RsyncExecutor) executeAgentForward(ctx context.Context, source, destina
 // it, which is the whole point. stderr is kept separately — it is where rsync
 // puts the failure, and with the streams split it would otherwise be discarded.
 func (e *RsyncExecutor) runLocal(ctx context.Context, args []string, mode string) error {
-	cmd := exec.Command("rsync", args...)
+	// CommandContext so a cancelled migration kills rsync instead of waiting it
+	// out; WaitDelay bounds the wait for its pipes once it has been killed.
+	cmd := exec.CommandContext(ctx, "rsync", args...)
+	cmd.WaitDelay = rsyncWaitDelay
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("rsync %s: open stdout: %w", mode, err)
@@ -354,6 +381,9 @@ func (e *RsyncExecutor) runLocal(ctx context.Context, args []string, mode string
 	}
 	moved := streamRsync(ctx, stdout, tail)
 	if err := cmd.Wait(); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
 		return fmt.Errorf("rsync %s failed: %w\nOutput: %s", mode, err, tail.String())
 	}
 	e.reportFinal(ctx, moved, tail)
@@ -402,11 +432,52 @@ func (e *RsyncExecutor) formatSSHAddress(sshCfg *SSHConfig) string {
 	return net.JoinHostPort(host, fmt.Sprintf("%d", port))
 }
 
+// sshConnectTimeout returns how long a connection to cfg may take to open, TCP
+// and handshake together: cfg.ConnectTimeout seconds, or the 30 s core.Dial uses
+// when it is unset. Without a bound an unreachable host is waited out for the
+// kernel's TCP timeout, about two minutes, once per connection the transfer opens.
+func sshConnectTimeout(cfg *SSHConfig) time.Duration {
+	if cfg.ConnectTimeout > 0 {
+		return time.Duration(cfg.ConnectTimeout) * time.Second
+	}
+	return 30 * time.Second
+}
+
+// dialSSH opens an SSH connection to cfg's host within sshConnectTimeout, giving
+// up early when ctx is cancelled.
+func (e *RsyncExecutor) dialSSH(ctx context.Context, cfg *SSHConfig, config *ssh.ClientConfig) (*ssh.Client, error) {
+	timeout := sshConnectTimeout(cfg)
+	addr := e.formatSSHAddress(cfg)
+
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	// The handshake is bounded by the same deadline, and cancelling ctx closes
+	// the connection under it.
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	sshConn, chans, reqs, err := ssh.NewClientConn(conn, addr, config)
+	if !stop() || err != nil {
+		conn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return ssh.NewClient(sshConn, chans, reqs), nil
+}
+
 // ensureRemoteDir creates dirPath (and any missing parents) on the host described by
 // cfg via a short-lived SSH session. rsync's receiving side only auto-creates the
 // final path component when its parent already exists, so a blank destination root
 // (e.g. an empty target container) needs this explicit "mkdir -p" beforehand.
-func (e *RsyncExecutor) ensureRemoteDir(cfg *SSHConfig, dirPath string) error {
+func (e *RsyncExecutor) ensureRemoteDir(ctx context.Context, cfg *SSHConfig, dirPath string) error {
 	keyData, err := e.loadPrivateKeyData(cfg)
 	if err != nil {
 		return fmt.Errorf("failed to load private key for mkdir: %w", err)
@@ -416,7 +487,7 @@ func (e *RsyncExecutor) ensureRemoteDir(cfg *SSHConfig, dirPath string) error {
 		return fmt.Errorf("failed to parse private key for mkdir: %w", err)
 	}
 
-	client, err := ssh.Dial("tcp", e.formatSSHAddress(cfg), &ssh.ClientConfig{
+	client, err := e.dialSSH(ctx, cfg, &ssh.ClientConfig{
 		User:            cfg.Username,
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // TODO: Implement host key verification when system-level key management is available
@@ -519,6 +590,8 @@ func (e *RsyncExecutor) buildRemoteSSHOptions(dstSSH *SSHConfig) string {
 	// Disable strict host key checking
 	parts = append(parts, "-o StrictHostKeyChecking=no")
 	parts = append(parts, "-o UserKnownHostsFile=/dev/null")
+	// Bound the source's connection to the destination as dialSSH bounds ours.
+	parts = append(parts, fmt.Sprintf("-o ConnectTimeout=%d", int(sshConnectTimeout(dstSSH).Seconds())))
 
 	return strings.Join(parts, " ")
 }

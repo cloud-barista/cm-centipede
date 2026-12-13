@@ -63,20 +63,42 @@ The source is built from the vendor's apt repository, so all four engines work
 there. The **target** is limited to what the CSP offers as a managed service —
 self-hosted targets are out of scope.
 
-| Engine | AWS target | NCP target |
-|---|---|---|
-| mysql | RDS | Cloud DB for MySQL |
-| mariadb | RDS | **none** — NCP has no managed MariaDB |
-| postgresql | RDS | Cloud DB for PostgreSQL |
-| mongodb | **none** — see below | Cloud DB for MongoDB (STAND_ALONE) |
+| Engine | AWS target | NCP target | Alibaba target | Azure target | GCP target |
+|---|---|---|---|---|---|
+| mysql | RDS | Cloud DB for MySQL | ApsaraDB RDS | Flexible Server | Cloud SQL |
+| mariadb | RDS | **none** — NCP has no managed MariaDB | ApsaraDB RDS (HighAvailability only) | **none** — retired 2025-09-19 | **none** |
+| postgresql | RDS | Cloud DB for PostgreSQL | ApsaraDB RDS | Flexible Server | Cloud SQL |
+| mongodb | **none** — see below | Cloud DB for MongoDB (STAND_ALONE) | ApsaraDB for MongoDB (replica set) | Cosmos DB for MongoDB vCore | **none** |
 
 **Why no MongoDB on AWS.** The only managed option is DocumentDB, which exposes
 no public endpoint; a client outside the VPC cannot reach it without a tunnel or
 a VPN. Running MongoDB on EC2 would work but is self-hosting, which this tool
-does not do. Use NCP for mongodb columns.
+does not do. Use NCP, Alibaba or Azure for mongodb columns.
 
 **Why no MariaDB on NCP.** NCP offers MariaDB only as something you install
-yourself on a server. Use AWS for mariadb columns.
+yourself on a server. Use AWS or Alibaba for mariadb columns.
+
+**Alibaba runs all four.** Its public endpoints are created through the API, so
+unlike NCP there is no console step. The differences worth knowing: MariaDB is
+sold as HighAvailability only, so a standby is billed too; and a MongoDB target
+is a replica set reached as `root` through the Primary's public address, with
+`directConnection=true`.
+
+**Azure is closest to AWS.** No network module (public access and a firewall
+rule per server), a resource group per column, and the cells' databases made by
+`my-target` / `pg-target`, since the Flexible Server admin may `CREATE
+DATABASE`. Azure Database for MariaDB was retired. **MongoDB vCore is not
+MongoDB itself**, and two things follow from it: it hands out only a
+`mongodb+srv://` string, so the matrix resolves the SRV record to the host and
+port data-mig connects to; and it requires TLS, so its cells run at `require`
+under the default `prefer`.
+
+**GCP is the simplest.** Cloud SQL for MySQL and PostgreSQL only, no network
+module (a public IP with an authorized network per instance), and the cells'
+databases made by `my-target` / `pg-target`, since the admin is a member of
+`cloudsqlsuperuser`. A deleted instance name cannot be reused for about a week,
+so each instance carries a random suffix kept in state. The Cloud SQL Admin API
+has to be enabled on the project beforehand.
 
 An impossible combination is refused by `assert_engine_known`
 (`scripts/lib/tofu.sh`) **before anything is created**, with the reason and what
@@ -118,6 +140,9 @@ green.
 ```bash
 ./scripts/aws-db-matrix.sh                    # everything in AWS_ENGINES
 ./scripts/ncp-db-matrix.sh --engines postgresql
+./scripts/alibaba-db-matrix.sh --engines mysql --dst-versions "8.0"
+./scripts/azure-db-matrix.sh --engines postgresql --dst-versions "16"
+./scripts/gcp-db-matrix.sh --engines mysql --dst-versions "8.4"
 ./scripts/aws-db-matrix.sh --only 8.4:8.0     # one cell of an existing matrix
 ./scripts/aws-db-matrix.sh --tls-mode require # demand TLS instead of preferring it
 ./scripts/aws-db-matrix.sh --cleanup          # reclaim what an interrupted run left
@@ -143,7 +168,7 @@ read a `.env` anyone else can. See [Credentials](#credentials).
             |
  Step 4  ./scripts/<csp>-db-matrix.sh        the matrix itself
             |    ├ pre-flight    honeybee, centipede, stack, credentials, versions
-            |    ├ network       NCP only: VPC + PUBLIC subnet
+            |    ├ network       NCP: VPC + PUBLIC subnet, Alibaba: VPC + vSwitch
             |    └ per column    prepare -> [NCP: console step] -> probe -> cells -> destroy
             |
  Step 5  logs/<csp>-db-matrix.log
@@ -198,8 +223,17 @@ so a charset regression shows up in the data.
 ## Credentials
 
 You type keys into `.env`; `up.sh` moves them into OpenBao and blanks them in the
-file. The tofu modules then read them through the `vault` provider, so no
-plaintext key stays on disk.
+file. Before every tofu command that configures providers, `_in_runner`
+(`scripts/lib/tofu.sh`) sources `scripts/lib/csp-env.sh`, which reads the CSP keys
+and exports them as the providers' own environment variables
+(`AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, `NCLOUD_ACCESS_KEY`/`NCLOUD_SECRET_KEY`,
+`ALIBABA_CLOUD_ACCESS_KEY_ID`/`ALIBABA_CLOUD_ACCESS_KEY_SECRET`,
+`ARM_CLIENT_ID`/`ARM_CLIENT_SECRET`/`ARM_TENANT_ID`/`ARM_SUBSCRIPTION_ID`,
+`GOOGLE_CREDENTIALS` put back together from the service account's fields).
+They never pass through a data source, so they never enter the state. The rdbms
+modules still read the DB master password through the `vault` provider, because
+the instance resource keeps it in the state anyway. That is why the state is
+encrypted (see [State encryption](#state-encryption)).
 
 ```
 .env (600)
@@ -210,13 +244,21 @@ plaintext key stays on disk.
     secret/csp/ncp   NCP_ACCESS_KEY / NCP_SECRET_KEY
     secret/db/aws    AWS_DB_PASSWORD
     secret/db/ncp    NCP_DB_PASSWORD
+    secret/csp/alibaba  ALIBABA_ACCESS_KEY_ID / ALIBABA_ACCESS_KEY_SECRET
+    secret/db/alibaba   ALIBABA_DB_PASSWORD (RDS and MongoDB share it)
+    secret/csp/azure    AZURE_CLIENT_ID / _CLIENT_SECRET / _TENANT_ID / _SUBSCRIPTION_ID
+    secret/db/azure     AZURE_DB_PASSWORD (the three services share it)
+    secret/csp/gcp      GCP_CLIENT_ID / _CLIENT_EMAIL / _PRIVATE_KEY_ID / _PRIVATE_KEY / _PROJECT_ID
+    secret/db/gcp       GCP_DB_PASSWORD (MySQL and PostgreSQL share it)
       │
-      ├──▶ tofu provider "vault"          preparation
-      └──▶ vault_db_password() in tofu.sh target databases, probe, centipede request
+      ├──▶ lib/csp-env.sh (env vars)      CSP keys for the providers
+      ├──▶ tofu provider "vault"          DB password for the rdbms modules
+      ├──▶ vault_db_password() in tofu.sh target databases, probe, centipede request
+      └──▶ Transit key tofu-state         encrypts every tofu state
 ```
 
-`register-creds.sh` validates the NCP password against the rules the ncloud
-provider enforces **before** anything is prepared. Without that check, NCP
+`register-creds.sh` validates the NCP, Alibaba, Azure and GCP passwords against the rules
+each CSP enforces **before** anything is prepared. Without that check, NCP
 reports the violation as a failed creation about 30 minutes later.
 
 ### What this protects, and what it does not
@@ -224,12 +266,43 @@ reports the violation as a failed creation about 30 minutes later.
 - **`VAULT_TOKEN` stays in `.env` permanently.** It is the OpenBao root token;
   anything that can read the file can read every stored credential. The file mode
   is the whole protection, which is why 600 is enforced.
-- **`terraform.tfstate` holds the DB master password in plaintext.** This is
-  inherent to Terraform/OpenTofu state. All state files are git-ignored.
+- **`terraform.tfstate` holds the DB master password, but only as ciphertext.**
+  The state is encrypted (see below), so the file alone reveals nothing. Anyone
+  holding `VAULT_TOKEN` can still decrypt it through OpenBao. All state files are
+  git-ignored.
+- **`tofu/my-target` and `tofu/pg-target` take the DB master password as a
+  variable, passed as `TF_VAR_password`** for their apply and destroy only
+  (`target_db_create`, `target_db_drop`, `--cleanup`). It is never written to
+  `matrix.auto.tfvars.json`, which stays on disk after the run. `docker exec`
+  gets only the name (`-e TF_VAR_password`), so the value is not in the process
+  list either.
 - **The target password travels in the centipede request body**, and in
   `MODE=ssh` the SSH private key travels in the honeybee request body — honeybee
   stores the PEM itself, not a path. Both are masked in `logs/*-api.log`, but
   they are on the wire; use this against test credentials only.
+
+## State encryption
+
+Every state and plan file is encrypted (AES-GCM), and its data key is wrapped by
+the OpenBao Transit key `tofu-state`. The file holds only ciphertext, and
+reading it needs OpenBao unsealed.
+
+| Where | What |
+|---|---|
+| `docker-compose.yaml` | `TF_ENCRYPTION` and `BAO_TOKEN` (root token) on the runner |
+| `init/openbao/openbao-transit.sh` | creates the Transit key; `up.sh` runs it every time |
+| `up.sh` | lists any state file still in plaintext |
+| `down.sh --volumes` | refuses while a state still tracks a resource or cannot be read; otherwise removes the states with the storage (`FORCE_WIPE=1` overrides) |
+| `openbao-init.sh` | refuses to initialize a new OpenBao while an encrypted state exists (`FORCE_REINIT=1` overrides) |
+
+- **A plaintext state is refused** (`enforced = true`). A matrix state is rebuilt
+  every run, so one that tracks no resource (`tofu state list` shows only
+  `data.*`) can be deleted.
+- **Losing the key loses every state.** The key lives only in
+  `container-volume/openbao-data/` and needs
+  `init/openbao/secrets/openbao-init.json` to open, so back up the two together.
+- **Read state only through tofu.** Use `tofu state list` or `tofu output` inside
+  the runner; the JSON on disk is ciphertext.
 
 ---
 
@@ -243,7 +316,12 @@ reports the violation as a failed creation about 30 minutes later.
 | `my-target` | `mysql_database` | per **AWS** MySQL/MariaDB cell |
 | `pg-target` | `postgresql_database` + optional `postgresql_grant` | per **AWS** PostgreSQL cell |
 | `ncp-target` | `ncloud_mysql_databases` / `ncloud_postgresql_databases` | per **NCP** cell |
-| `aws/versions`, `ncp/versions` | nothing — data sources only | on demand |
+| `alibaba/network` | VPC + vSwitch | once per run |
+| `alibaba/rdbms` | one `alicloud_db_instance` + account + admin database + public connection, or one `alicloud_mongodb_instance` + public address | per column |
+| `alibaba-target` | `alicloud_db_database` (DBOwner on PostgreSQL) | per **Alibaba** MySQL/MariaDB/PostgreSQL cell |
+| `azure/rdbms` | a resource group + one Flexible Server (MySQL or PostgreSQL) + admin database + firewall rule, or one `azurerm_mongo_cluster` + firewall rule | per column |
+| `gcp/rdbms` | one `google_sql_database_instance` (MySQL or PostgreSQL) + admin database + user | per column |
+| `aws/versions`, `ncp/versions`, `alibaba/versions` | nothing — data sources only | on demand |
 
 **Why a cell's databases are made two different ways.** On AWS the master
 account is a real administrator, so `my-target` and `pg-target` connect to the
@@ -251,7 +329,9 @@ instance and run `CREATE DATABASE`. On NCP it is not: its managed databases are
 administered through the CSP, the master account holds rights on the databases
 the service knows about, and creating one over the wire is refused —
 `Error 1044 (42000): Access denied for user 'dbadmin'@'%' to database
-'cptfm_probe'`. So NCP cells go through the CSP API instead.
+'cptfm_probe'`. So NCP cells go through the CSP API instead. Alibaba cells do
+the same (`alibaba-target`, `alicloud_db_database`), which is also how tofuenv
+creates its Alibaba databases.
 
 The API also takes an **owner** at creation time, which a wire-protocol
 `CREATE DATABASE` would leave as whoever connected. That is worth having, but it
@@ -307,7 +387,7 @@ recognised by name in a console.
 | Step | What happens |
 |---|---|
 | 1 | Build the source image if this version has none, start the container, wait for `matrix-init.service` |
-| 2 | Create the empty target database — `my-target` / `pg-target` on AWS, `ncp-target` on NCP |
+| 2 | Create the empty target database — `my-target` / `pg-target` on AWS, Azure and GCP, `ncp-target` on NCP, `alibaba-target` on Alibaba |
 | 3 | Register the source with cm-honeybee and collect it (`import/db`) |
 | 4 | `POST /plans/target` — **a downgrade is refused here, and the cell is BLOCK** |
 | 5 | `POST /migration`, then poll until it settles |
@@ -461,6 +541,23 @@ domain lands in state and in the outputs. If it is still absent, the column stop
 immediately rather than spending three minutes waiting on an address that does
 not exist.
 
+### 4. Azure PostgreSQL lets `session_replication_role` be set, but not reset
+
+data-mig sets `session_replication_role = replica` for a PostgreSQL restore, which
+silences FK checks and user triggers while the rows load, and sets it back to
+`DEFAULT` afterwards. The parameter needs superuser, so on most managed services
+the first `SET` is refused and data-mig loads without it - the FK constraints and
+triggers go on after the rows instead.
+
+**Azure Database for PostgreSQL Flexible Server allows the first and refuses the
+second**: its admin may set `replica`, but setting it back fails with
+
+    ERROR: permission denied to set parameter "session_replication_role" (SQLSTATE 42501)
+
+data-mig used to fail the restore on that, after every row was in. It now logs the
+refused statement and carries on: the setting is session-scoped, the connection
+closes with the restore, and nothing that still runs on it fires a trigger.
+
 ---
 
 ## Verdicts and results
@@ -552,7 +649,7 @@ CLI option  >  real shell variable  >  .env  >  script default
 | `<CSP>_<ENGINE>_DST_VERSIONS` | | columns: managed engine versions |
 | `TARGET_TLS_MODE` | `prefer` | transport security for every target connection |
 | `AWS_TARGET_SECURE_TRANSPORT` | `csp-default` | `off` attaches a parameter group allowing plaintext |
-| `PG_TARGET_TEMPLATE` | `template1` | template each cell's database is copied from (AWS only) |
+| `PG_TARGET_TEMPLATE` | `template1` | template each cell's database is copied from (AWS, Azure and GCP) |
 | `DBMS_ON_FAILURE` | `cleanup` | `keep` leaves a failed target database for inspection |
 | `MODE` | `direct` | source access: `direct` or `ssh`. The target is always `direct` |
 
@@ -565,6 +662,9 @@ release.
 ```bash
 ./scripts/aws-db-versions.sh              # read-only
 ./scripts/ncp-db-versions.sh
+./scripts/alibaba-db-versions.sh
+./scripts/azure-db-versions.sh
+./scripts/gcp-db-versions.sh
 ./scripts/aws-db-versions.sh --write      # write the result into *_DST_VERSIONS
 ```
 
@@ -574,3 +674,29 @@ summary**: the provider has no data source that lists every version, so
 not unavailable — put the version in `<CSP>_<engine>_DST_VERSIONS` and the plan
 decides. The authoritative check is the matrix's own `tofu plan` per target
 version, which also catches "cannot be ordered with this instance class".
+
+**Alibaba's catalog is complete for what it is asked**: the RDS versions sold in
+`ALIBABA_ZONE` for the edition each engine is created with
+(`ALIBABA_<ENGINE>_CATEGORY`). The provider has no data source for MongoDB, so
+its versions and classes come from the Alibaba Cloud CLI in the tofu runner
+(`aliyun dds DescribeAvailableResource`, read-only), filtered by
+`ALIBABA_MONGODB_NODES` and `ALIBABA_MONGODB_STORAGE_TYPE`. The matrix refuses a
+MongoDB version or class that is not on sale before anything is created; an RDS
+class is checked by the plan of `tofu/alibaba/rdbms`, which lists the classes
+that are sold when it does not fit.
+
+**Azure has no catalogue data source in azurerm**, so `azure-db-versions.sh`
+reads the ARM REST API instead, read-only (`lib/azure-catalog.sh`, in the tofu
+runner): the MySQL and PostgreSQL Flexible Server versions and SKUs sold in
+`AZURE_REGION` (MySQL limited to the versions azurerm accepts: 5.7, 8.0.21,
+8.4). A SKU not sold for a version is refused before anything is created. Azure
+has no API listing the MongoDB vCore versions; what is shown are the ones
+azurerm accepts (5.0-8.0), and only when the region sells vCore at all.
+
+**GCP has no catalogue data source in google** either, so `gcp-db-versions.sh`
+reads the Cloud SQL Admin REST API, read-only (`lib/gcp-catalog.sh`, in the tofu
+runner, with a token signed from the service account's key): the versions any
+Cloud SQL flag applies to, written as `.env` takes them (`MYSQL_8_4` -> `8.4`,
+`POSTGRES_16` -> `16`), and the predefined tiers of `GCP_REGION`. A
+`db-custom-<vCPU>-<MB>` tier is built to measure and listed nowhere, so it is
+left to the apply.

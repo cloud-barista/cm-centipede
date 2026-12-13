@@ -16,6 +16,15 @@ output "key_file" {
   value       = local.host_key_path
 }
 
+output "ssh_port" {
+  value = 22
+}
+
+output "open_ports" {
+  description = "Inbound ports the security group opens to allowed_cidr: SSH, RDP on windows, and the installed servers' ports"
+  value       = concat([22], [for p in local.ingress_ports : p.port])
+}
+
 output "ssh_command" {
   description = "Ready-to-use SSH command"
   value       = "ssh -i ${local.host_key_path} ${local.ssh_user}@${aws_instance.vm.public_ip}"

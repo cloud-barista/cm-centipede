@@ -141,6 +141,18 @@ assert_no_placeholder() {
         v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
         [ "$v" = "changeme" ] && bad+=("${name}    (still ChangeMe)")
     done
+    # Every other CSP's DB password: .env.example ships it as ChangeMe too, but
+    # it may be left out entirely for a CSP that is not used, so only a value
+    # still reading ChangeMe is refused. A missing one is require_csp_env's call.
+    local csp
+    for csp in $BEETLEENV_ALL_CSPS; do
+        name="BEETLEENV_$(csp_upper "$csp")_DB_PASSWORD"
+        case " ${PLACEHOLDER_ENV[*]} " in *" ${name} "*) continue ;; esac
+        [ -n "${!name+x}" ] || continue
+        v="$(printf '%s' "${!name}" | tr '[:upper:]' '[:lower:]')"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        [ "$v" = "changeme" ] && bad+=("${name}    (still ChangeMe)")
+    done
     if [ "${#bad[@]}" -eq 0 ]; then return 0; fi
     log_error "These keys in ${ENV_FILE} must be changed from ChangeMe (an empty value is allowed):"
     printf '         %s\n' "${bad[@]}" >&2
@@ -422,36 +434,132 @@ require_csp_env() {
         return 1
     fi
     validate_db_password "$csp" || return 1
+    validate_db_admin_user "$csp" || return 1
     validate_db_access "$csp" || return 1
     return 0
 }
 
-# validate_db_access <csp> — cb-spider v0.13.16+ refuses an NCP create with
-#   PublicAccess=true (NCP has no API to issue a public domain), and cm-beetle's
-#   migration API passes it through unchecked, so the refusal would otherwise
-#   arrive only once the create request has gone out.
+# validate_db_access <csp> — the publicAccess values a CSP cannot be created
+#   with. cm-beetle's migration API passes publicAccess through unchecked, so
+#   each of these would otherwise surface only once the create has gone out.
+#
+#   ncp    true is refused: cb-spider v0.13.16+ rejects an NCP Cloud DB create
+#          with it (NCP has no API to issue a public domain).
+#   azure  false is refused: cb-spider then adds the Microsoft.DBforMySQL
+#          delegation to the first subnet - the one the VM uses - and never
+#          removes it, so the shared network stops being able to hold a VM.
+#   gcp    false is refused: cb-spider's private Cloud SQL path needs Service
+#          Networking peering it does not create (a TODO in its RDBMSHandler),
+#          so the create cannot reach the vNet.
 validate_db_access() {
-    [ "$(csp_lower "$1")" = "ncp" ] || return 0
-    if [ "$(db_public_access ncp)" = "true" ]; then
-        log_error "BEETLEENV_NCP_DB_PUBLIC_ACCESS=true cannot be used: cb-spider refuses an NCP Cloud DB"
-        log_error "  create with publicAccess=true. Set it to false. Outside access comes from the"
-        log_error "  console's public domain plus BEETLEENV_NCP_DB_ACG_ALLOW_ALL_INBOUND=true -"
-        log_error "  see ./scripts/ncp-db-domain.sh."
-        return 1
-    fi
+    local csp
+    csp="$(csp_lower "$1")"
+    case "$csp" in
+        ncp)
+            if [ "$(db_public_access ncp)" = "true" ]; then
+                log_error "BEETLEENV_NCP_DB_PUBLIC_ACCESS=true cannot be used: cb-spider refuses an NCP Cloud DB"
+                log_error "  create with publicAccess=true. Set it to false. Outside access comes from the"
+                log_error "  console's public domain plus BEETLEENV_NCP_DB_ACG_ALLOW_ALL_INBOUND=true -"
+                log_error "  see ./scripts/ncp-db-domain.sh."
+                return 1
+            fi ;;
+        azure)
+            if [ "$(db_public_access azure)" = "false" ]; then
+                log_error "BEETLEENV_AZURE_DB_PUBLIC_ACCESS=false cannot be used: cb-spider would delegate the"
+                log_error "  first subnet to Azure MySQL - the subnet the VM uses - and never undo it."
+                log_error "  Set it to true. cb-spider then opens the server with an AllowAll firewall rule."
+                return 1
+            fi ;;
+        gcp)
+            if [ "$(db_public_access gcp)" = "false" ]; then
+                log_error "BEETLEENV_GCP_DB_PUBLIC_ACCESS=false cannot be used: a private Cloud SQL instance"
+                log_error "  needs Service Networking peering, which cb-spider does not create."
+                log_error "  Set it to true. cb-spider then authorizes 0.0.0.0/0 on the instance."
+                return 1
+            fi ;;
+    esac
     return 0
+}
+
+# validate_db_admin_user <csp> — admin logins the CSP rejects. cb-tumblebug
+#   checks "admin" itself (assets/rdbmsinfo.yaml), but only at create time, after
+#   the shared network has been made; Azure's own list is longer.
+validate_db_admin_user() {
+    local csp user reserved r
+    csp="$(csp_lower "$1")"
+    user="$(csp_env "$csp" DB_ADMIN_USERNAME | tr '[:upper:]' '[:lower:]')"
+    if [ -z "$user" ]; then return 0; fi
+
+    case "$csp" in
+        azure)   reserved="admin administrator root guest public sa azure_superuser azure_pg_admin" ;;
+        alibaba) reserved="admin" ;;
+        *)       return 0 ;;
+    esac
+    for r in $reserved; do
+        if [ "$user" = "$r" ]; then
+            log_error "BEETLEENV_$(csp_upper "$csp")_DB_ADMIN_USERNAME='${user}' is reserved on ${csp}."
+            log_error "  Reserved: ${reserved}"
+            return 1
+        fi
+    done
+    return 0
+}
+
+# char_classes <string> — how many of upper case, lower case, digits and
+#   everything else the string contains. Azure and Alibaba both want three.
+char_classes() {
+    local n=0
+    printf '%s' "$1" | grep -q '[A-Z]' && n=$((n + 1))
+    printf '%s' "$1" | grep -q '[a-z]' && n=$((n + 1))
+    printf '%s' "$1" | grep -q '[0-9]' && n=$((n + 1))
+    printf '%s' "$1" | grep -q '[^A-Za-z0-9]' && n=$((n + 1))
+    printf '%s' "$n"
 }
 
 # validate_db_password <csp> — checked here because the CSP checks it far too
 #   late: NCP enforces its own rule and only reports the violation when the
-#   database is created, which is about half an hour into the run.
+#   database is created, which is about half an hour into the run. Azure and
+#   Alibaba report theirs at create time too, after the shared network exists.
 validate_db_password() {
-    local csp password
+    local csp password up len user
     csp="$(csp_lower "$1")"
+    up="$(csp_upper "$csp")"
     password="$(csp_env "$csp" DB_PASSWORD)"
     if [ -z "$password" ]; then return 0; fi
+    len="${#password}"
 
-    if [ "$csp" = "ncp" ]; then
+    if [ "$csp" = "azure" ]; then
+        # Azure Database for MySQL: 8-128, three of the four classes, and not
+        # containing the admin login.
+        if [ "$len" -lt 8 ] || [ "$len" -gt 128 ]; then
+            log_error "BEETLEENV_AZURE_DB_PASSWORD must be 8-128 characters (it is ${len})."
+            return 1
+        fi
+        if [ "$(char_classes "$password")" -lt 3 ]; then
+            log_error "BEETLEENV_AZURE_DB_PASSWORD needs three of: upper case, lower case, digits, special characters."
+            return 1
+        fi
+        user="$(csp_env "$csp" DB_ADMIN_USERNAME | tr '[:upper:]' '[:lower:]')"
+        if [ -n "$user" ] && printf '%s' "$password" | tr '[:upper:]' '[:lower:]' | grep -qF "$user"; then
+            log_error "BEETLEENV_AZURE_DB_PASSWORD must not contain the admin login (${user})."
+            return 1
+        fi
+    elif [ "$csp" = "alibaba" ]; then
+        # ApsaraDB RDS: 8-32, three of the four classes, and only these specials
+        # (cb-tumblebug assets/rdbmsinfo.yaml, adminUserPasswordRequirement).
+        if [ "$len" -lt 8 ] || [ "$len" -gt 32 ]; then
+            log_error "BEETLEENV_ALIBABA_DB_PASSWORD must be 8-32 characters (it is ${len})."
+            return 1
+        fi
+        if printf '%s' "$password" | grep -q '[^A-Za-z0-9!@#$%^&*()_+=-]'; then
+            log_error "BEETLEENV_ALIBABA_DB_PASSWORD may hold only letters, digits and !@#\$%^&*()_+-="
+            return 1
+        fi
+        if [ "$(char_classes "$password")" -lt 3 ]; then
+            log_error "BEETLEENV_ALIBABA_DB_PASSWORD needs three of: upper case, lower case, digits, !@#\$%^&*()_+-="
+            return 1
+        fi
+    elif [ "$csp" = "ncp" ]; then
         local len="${#password}"
         if [ "$len" -lt 8 ] || [ "$len" -gt 20 ]; then
             log_error "BEETLEENV_NCP_DB_PASSWORD must be 8-20 characters (it is ${len})."

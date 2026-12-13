@@ -17,6 +17,16 @@ output "s3_endpoint" {
   value       = local.os_endpoint
 }
 
+output "s3_endpoint_url" {
+  description = "S3-compatible API endpoint as a URL (HTTPS, port 443)"
+  value       = "https://${local.os_endpoint}:443"
+}
+
+output "s3_endpoint_port" {
+  description = "Port of the S3-compatible API endpoint"
+  value       = 443
+}
+
 output "s3_signing_region" {
   description = "S3 signing region (differs from the provider region)"
   value       = local.os_signing_region

@@ -44,7 +44,8 @@ func GetMigration(id string) (*model.Migration, error) {
 	return &m, nil
 }
 
-// applyMigrationFilter adds the status and created_at conditions of f to q.
+// applyMigrationFilter adds the status, created_at and category conditions of f
+// to q.
 // Both list queries go through it so the two endpoints cannot drift apart in
 // what a filter means.
 func applyMigrationFilter(q *gorm.DB, f model.MigrationListFilter) *gorm.DB {
@@ -65,7 +66,34 @@ func applyMigrationFilter(q *gorm.DB, f model.MigrationListFilter) *gorm.DB {
 	if f.DateToExcl != "" {
 		q = q.Where("created_at < ?", f.DateToExcl)
 	}
+	if cond := categoryCondition(f.Category); cond != "" {
+		q = q.Where(cond)
+	}
 	return q
+}
+
+// planUnitCount is the SQL count of one unit array in the stored plan. The plan
+// column is JSON whose structure survives encryption (only the connection inside
+// each unit is replaced), and an empty array is omitted from it, hence IFNULL.
+func planUnitCount(key string) string {
+	return "IFNULL(json_array_length(plan, '$.targetDataMigrationModel." + key + "'), 0)"
+}
+
+// categoryCondition returns the WHERE clause selecting migrations of category,
+// or "" for no filter. It mirrors the precedence of the category constants —
+// file systems first, then object storage, then databases — so that a filtered
+// list agrees with the category shown for each row.
+func categoryCondition(category string) string {
+	fs, obj, dbs := planUnitCount("fileSystems"), planUnitCount("objectStorages"), planUnitCount("databases")
+	switch category {
+	case model.CategoryFileSystem:
+		return fs + " > 0"
+	case model.CategoryObjectStorage:
+		return fs + " = 0 AND " + obj + " > 0"
+	case model.CategoryDatabase:
+		return fs + " = 0 AND " + obj + " = 0 AND " + dbs + " > 0"
+	}
+	return ""
 }
 
 // newMigrationSummaries projects rows into list summaries.

@@ -68,31 +68,36 @@ there. The **target** has to clear two separate bars: the CSP must offer it as a
 managed service — self-hosted targets are out of scope — and cm-beetle must be
 able to ask for it.
 
-| Engine | AWS target | NCP target |
-|---|---|---|
-| mysql | RDS | Cloud DB for MySQL |
-| mariadb | RDS | **none** — NCP has no managed MariaDB |
-| postgresql | **not yet** — beetle cannot ask for it | **not yet** — beetle cannot ask for it |
-| mongodb | **none** — see below | **not yet** — beetle cannot ask for it |
+| Engine | AWS | NCP | Alibaba | Azure | GCP |
+|---|---|---|---|---|---|
+| mysql | RDS | Cloud DB for MySQL | ApsaraDB RDS | Flexible Server | Cloud SQL |
+| mariadb | RDS | **none** | ApsaraDB RDS ¹ | **none** — retired 2025-09-19 | **none** |
+| postgresql | **not yet** | **not yet** | **not yet** | **not yet** | **not yet** |
+| mongodb | **none** — see below | **not yet** | **not yet** | **none** | **none** |
 
-**Runnable today: AWS mysql, AWS mariadb, NCP mysql.**
+¹ Sold in the HighAvailability edition only, so the column runs two nodes and is
+billed for both, although a single node is asked for.
+
+**Runnable today: mysql on all five, mariadb on AWS and Alibaba.**
 
 **Why postgresql and mongodb are "not yet".** cm-beetle's managed-RDBMS model
-declares `dbEngine` as `enums:"mysql,mariadb"`, and for anything else
-`selectEngineVersion` returns a **mysql recommendation with a warning instead of
-an error** (`pkg/core/recommendation/rdbms.go`). Silently building the wrong
-engine is worse than refusing, so this matrix refuses first. The lists live in
-`BEETLE_ENGINES_<CSP>` in `scripts/lib/beetle.sh` — one line per CSP, which is
-what changes the day beetle gains an engine, or set it in `.env` to try it
-without patching.
+declares `dbEngine` as `enums:"mysql,mariadb"`, and the support matrix its
+recommendation reads from cb-tumblebug lists no other engine for any CSP, so
+beetle refuses them (`pkg/core/recommendation/rdbms.go`). This matrix refuses
+first, before the network is created, and says which wall was hit. The lists
+live in `BEETLE_ENGINES_<CSP>` in `scripts/lib/beetle.sh` — one line per CSP,
+which is what changes the day beetle gains an engine, or set it in `.env` to try
+it without patching.
 
 **Why no MongoDB on AWS.** The only managed option is DocumentDB, which exposes
 no public endpoint; a client outside the VPC cannot reach it without a tunnel or
 a VPN. Running MongoDB on EC2 would work but is self-hosting, which this tool
 does not do.
 
-**Why no MariaDB on NCP.** NCP offers MariaDB only as something you install
-yourself on a server. Use AWS for mariadb columns.
+**Why no MariaDB on NCP, Azure or GCP.** NCP offers MariaDB only as something
+you install yourself on a server, Azure Database for MariaDB was retired on
+2025-09-19, and Cloud SQL never offered it. Use AWS or Alibaba for mariadb
+columns.
 
 An impossible combination is refused by `assert_engine_known`
 (`scripts/lib/beetle.sh`) **before anything is created**, with the reason and what
@@ -136,6 +141,7 @@ green.
 ```bash
 ./scripts/aws-db-matrix.sh                    # everything in AWS_ENGINES
 ./scripts/ncp-db-matrix.sh --engines mysql
+./scripts/alibaba-db-matrix.sh                # also azure-, gcp-db-matrix.sh
 ./scripts/aws-db-matrix.sh --only 8.4:8.0     # one cell of an existing matrix
 ./scripts/aws-db-matrix.sh --tls-mode require # demand TLS instead of letting centipede decide
 ./scripts/aws-db-matrix.sh --target-db-create matrix
@@ -167,8 +173,8 @@ it, so the matrix warns and carries on. It still holds a password. See
             |
  Step 3  ./scripts/<csp>-db-matrix.sh        the matrix itself
             |    ├ pre-flight    honeybee, centipede, beetle, tumblebug,
-            |    │               connection, password, namespace, versions
-            |    ├ network       vNet + two subnets + security group — both CSPs
+            |    │               connection, zone, password, namespace, versions
+            |    ├ network       vNet + two subnets + security group — every CSP
             |    └ per column    create -> [NCP: console step] -> probe -> cells -> delete
             |
  Step 4  logs/<csp>-db-matrix.log
@@ -251,7 +257,13 @@ secret store later changes that one function and nothing else.
 
 `assert_db_password` validates the NCP password against the rules NCP enforces
 **before** anything is prepared. Without that check, NCP reports the violation
-as a failed creation about 30 minutes later.
+as a failed creation about 30 minutes later. Alibaba and Azure report theirs at
+create time too, so their rules are checked the same way:
+
+| CSP | Password | Reserved admin login |
+|---|---|---|
+| Alibaba | 8-32 characters, three of upper/lower/digit/special, specials limited to `!@#$%^&*()_+-=` | `admin` |
+| Azure | 8-128 characters, three of upper/lower/digit/special, must not contain the admin login | `admin`, `administrator`, `root`, `guest`, `public`, `sa`, `azure_superuser`, `azure_pg_admin` |
 
 ---
 
@@ -267,11 +279,29 @@ as a failed creation about 30 minutes later.
 4. **`wait_target_reachable`** — TCP connect to the endpoint until it answers.
    Without this, every cell in the column fails one at a time with the same
    connection error.
+
+   What opens the address differs per CSP, and only on AWS is it the matrix's
+   own security group. On NCP it is the console's public domain plus the ACG
+   rule ([Known limitations](#known-limitations)); on Alibaba, Azure and GCP
+   cb-spider opens it itself once the instance runs — an API-allocated public
+   endpoint with an IP whitelist of `0.0.0.0/0`, an AllowAll firewall rule, and
+   an authorized network of `0.0.0.0/0` respectively. That is why
+   `<CSP>_DB_PUBLIC_ACCESS` must stay `true` on Azure and GCP, and the pre-flight
+   refuses `false` there: this host connects from outside the network, and a
+   private instance is out of its reach — on Azure the first subnet would also
+   be delegated to MySQL for good, and on GCP the Service Networking peering a
+   private instance needs is never created.
+
+   > ⚠ On Alibaba, Azure and GCP the database port stays open to the whole
+   > internet until the column deletes its instance. Test instances only.
 5. **The creation probe.** Creates a throwaway logical database with the very
    call the cells use, and drops it. Failing it marks the whole column SKIP, with
    the error the CSP actually returned.
 6. **Cells**, in source-version order.
-7. **`release_column`** — delete the instance, unless `--keep-instance`.
+7. **`release_column`** — delete the instance, unless `--keep-instance`. On
+   Alibaba this takes about nine minutes: the delete is asynchronous and the
+   instance keeps holding the vSwitch for a while, so cb-tumblebug waits 510
+   seconds before it answers. It is not hung.
 
 ---
 
@@ -337,7 +367,9 @@ AWS turns TLS on by default for some engine versions: **MariaDB 11.8 and later**
 set `require_secure_transport=ON`. It is not the engine's default but the
 parameter the CSP attaches to a managed instance — the same engine version run
 outside a managed service does not carry it. A client that can only speak
-plaintext cannot reach those instances at all.
+plaintext cannot reach those instances at all. Azure Database for MySQL Flexible
+Server does the same for every version, so `TARGET_TLS_MODE=disable` cannot
+reach an Azure target; `auto`, the default, connects over TLS.
 
 `TARGET_TLS_MODE` sets transport security per connection: `auto`, or one of the
 five libpq-style modes:
@@ -365,6 +397,7 @@ picks the mode from its `recommendedSSLMode`:
 | cm-beetle reports | centipede connects with |
 |---|---|
 | `VERIFY_IDENTITY` (AWS) | `verify-full`, against the CA cb-spider collected |
+| `VERIFY_IDENTITY`, but the endpoint is an IP address (GCP) | `verify-ca`, against the CA cb-spider collected — cb-spider reports `VERIFY_IDENTITY` for any SAN, and the certificate names no IP SAN |
 | `VERIFY_CA` | `verify-ca`, against the CA cb-spider collected |
 | `DISABLED` (NCP Cloud DB for MySQL) | `disable` |
 | a verify mode, but no CA collected | `require` |
@@ -413,7 +446,7 @@ anywhere in the beetle stack** — which is also why there is no
 the column SKIPs and prints why, a result about this stack worth having; with
 v0.13.10 or later it can PASS.
 
-### 2. Automated backups turn on binary logging, and that blocks stored functions
+### 2. Binary logging blocks stored functions for an account without SUPER
 
 The seed carries a stored function on purpose, and on MySQL and MariaDB that one
 object decides whether a cell can finish. Restoring it into a managed instance
@@ -441,14 +474,24 @@ managed service never grants `SUPER` to the master account — it keeps it for i
 own maintenance user. Nothing about the migration is at fault, and nothing in the
 dump is missing.
 
-**Why the matrix forces the backup retention to zero.** On RDS, automated backups
-are what turn binary logging on. Ask for none and the binary log stays off, and
-the function restores under the ordinary `CREATE ROUTINE` privilege. cm-beetle's
-recommendation answers a requested `0` with the CSP's own default of `7`, so the
-matrix sets `backupRetentionDays` again on the create call itself, where it is
-read. `<CSP>_DB_BACKUP_RETENTION_DAYS` is the knob, and `0` is the default for
-this reason rather than to save money — though an instance that lives for one
-column has nothing worth backing up either.
+**Whether a cell hits it depends on the CSP.** It takes the binary log being on
+and the master account having neither `SUPER` nor
+`log_bin_trust_function_creators=1`, and all three are the service's own
+choices: whether the binary log follows automated backups, what the parameter
+defaults to, and how much privilege the master account is given all differ from
+one CSP to the next. So the same seed restores cleanly on one and stops at the
+function on another.
+
+**Why the matrix forces the backup retention to zero.** It is the one lever this
+stack has. Where the binary log follows automated backups, asking for none keeps
+it off and the function restores under the ordinary `CREATE ROUTINE` privilege.
+cm-beetle's recommendation answers a requested `0` with the CSP's own default of
+`7`, so the matrix sets `backupRetentionDays` again on the create call itself,
+where it is read. Where the binary log does not follow backups, the zero changes
+nothing, and the outcome is the service's to decide.
+`<CSP>_DB_BACKUP_RETENTION_DAYS` is the knob, and `0` is the default for this
+reason rather than to save money — though an instance that lives for one column
+has nothing worth backing up either.
 
 Three things worth knowing:
 
@@ -456,16 +499,16 @@ Three things worth knowing:
   beetle -> cb-tumblebug -> cb-spider before it reaches the CSP. Read it back off
   the instance to be sure: `backupRetentionDays` in
   `GET /migration/middleware/ns/{ns}/rdbms/{name}`.
-- **Raising it re-breaks every mysql and mariadb column**, not just the cell with
-  the function in it — the restore stops at that statement and the whole item
-  fails. If you need backups on for some other reason, expect those columns to go
+- **Raising it re-breaks every mysql and mariadb column** where the binary log
+  follows backups, not just the cell with the function in it — the restore stops
+  at that statement and the whole item fails. If you need backups on for some other reason, expect those columns to go
   red and read this section again.
 - **PostgreSQL is unaffected.** It has no equivalent of this gate, so its columns
   do not care what the retention is.
 
-If the retention cannot be held at zero, the only other way through is a
-parameter group with `log_bin_trust_function_creators=1` — the same wall as in 1,
-and just as manual.
+If the function still fails, the only other way through is a parameter group
+with `log_bin_trust_function_creators=1` — the same wall as in 1, and just as
+manual.
 
 ### 3. NCP managed databases need a public domain, issued by hand
 
@@ -602,9 +645,10 @@ CLI option  >  real shell variable  >  .env  >  script default
 | `MATRIX_NS` | `cpbdb01` | the cb-tumblebug namespace — this folder's own |
 | `MATRIX_NAME_PREFIX` | `cpbdb` | 2-6 chars; every resource name starts with it, and `--cleanup` matches on it |
 | `MATRIX_ALLOWED_CIDR` | `0.0.0.0/0` | inbound CIDR for the engine port |
-| `BEETLE_ENGINES_<CSP>` | `mysql mariadb` / `mysql` | what beetle can build there; widen to try a newly-supported engine |
+| `BEETLE_ENGINES_<CSP>` | `mysql mariadb` on AWS and Alibaba, `mysql` elsewhere | what beetle can build there; widen to try a newly-supported engine |
 | `HOST_IP` | `127.0.0.1` | how honeybee reaches a source container's published port |
-| `<CSP>_ZONE` / `_ZONE2` | | two different zones — a managed RDBMS wants both |
+| `<CSP>_ZONE` / `_ZONE2` | | two different zones — a managed RDBMS wants both. On Alibaba `_ZONE` must be the connection's zone (`ap-northeast-2a`): the instance is placed there with the first subnet as its vSwitch, and the pre-flight stops the run when they disagree. Azure's connection has no zone, so any two of `1` `2` `3` do |
+| `<CSP>_DB_PUBLIC_ACCESS` | `true` (`false` on NCP) | Azure and GCP take `true` only, NCP `false` only — see step 4 of [one column](#one-column-step-by-step) |
 | `<CSP>_VNET_CIDR` | | a /16, unless you set the subnet CIDRs yourself |
 | `BEETLE_USERNAME` / `_PASSWORD`, `TUMBLEBUG_USERNAME` / `_PASSWORD`, `CP_USER` / `CP_PASS` | `ChangeMe` | API credentials; no script default. Must be changed, empty allowed |
 | `SRC_DB_PASS` / `DB_ROOT_PASS` | `ChangeMe` | source database accounts; no default anywhere, cannot be empty |
@@ -612,7 +656,7 @@ CLI option  >  real shell variable  >  .env  >  script default
 | `<CSP>_DB_SRC_*` | 2 / 4096 / 100 | the source profile beetle sizes the target from |
 | `<CSP>_ENGINES` | | engines to run on this CSP |
 | `<CSP>_<ENGINE>_SRC_VERSIONS` | | rows: apt repository versions |
-| `<CSP>_<ENGINE>_DST_VERSIONS` | | columns: managed engine versions |
+| `<CSP>_<ENGINE>_DST_VERSIONS` | | columns: managed engine versions. Azure mysql takes `5.7` or `8.0.21` only (`8.0` also means `8.0.21`); GCP mysql 8.0 and earlier |
 | `TARGET_TLS_MODE` | `auto` | transport security for the **migration**, carried as `beetleDb.tlsMode`; `auto` lets centipede pick it from cm-beetle |
 | `TARGET_DB_CREATE` | `centipede` | who creates the target database — `centipede` or `matrix` |
 | `RDBMS_TIMEOUT` / `RDBMS_POLL_INTERVAL` | `2400` / `15` | waiting for a managed instance |
@@ -625,7 +669,7 @@ CLI option  >  real shell variable  >  .env  >  script default
 
 ```bash
 ./scripts/aws-db-versions.sh              # read-only
-./scripts/ncp-db-versions.sh
+./scripts/ncp-db-versions.sh              # also alibaba-, azure-, gcp-db-versions.sh
 ./scripts/aws-db-versions.sh --write      # write the result into *_DST_VERSIONS
 ```
 
@@ -633,3 +677,21 @@ It lists every engine the CSP sells, marking `*` for the ones in `<CSP>_ENGINES`
 and `-` for the ones beetle cannot build. `--write` fills in only the engines
 beetle can build — writing a version list for an engine that cannot be a target
 would put something in `.env` the matrix then refuses to run.
+
+**Azure MySQL offers more than it builds.** The catalogue lists `5.7`, `8.0.21`,
+`8.4` and `9.5`, but cb-spider creates every version other than `5.7` as
+`8.0.21`, silently. The pre-flight therefore refuses anything but `5.7`, `8.0`
+and `8.0.21` in `AZURE_MYSQL_DST_VERSIONS`, and `--write` writes only those. A
+source `8.4` against the `8.0.21` column is then a downgrade, so that cell
+BLOCKs — the verdict it should get, not a failure of the stack.
+
+**GCP MySQL 8.4 and later cannot be created today.** cb-spider names the Cloud
+SQL edition only for Enterprise Plus tiers and otherwise leaves it to GCP, which
+defaults to Enterprise Plus from 8.4 on. That edition refuses the tier beetle
+recommends for this matrix's source profile (`db-n1-standard-2`), so such a
+column fails at creation with `Invalid Tier ... for (ENTERPRISE_PLUS) Edition`.
+A larger source profile does not get round it: beetle never recommends an
+Enterprise Plus tier — GCP's catalogue lists them with `vCpuCount` -1, which
+beetle skips — and that edition would turn the binary log on and stop the
+seed's stored function anyway (Known limitations 2). Keep
+`GCP_MYSQL_DST_VERSIONS` to 8.0, and trim what `--write` adds.

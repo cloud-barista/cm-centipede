@@ -15,10 +15,13 @@
 #   interrupted run still says what exists, and --cleanup reclaims all of it.
 #
 # Credentials
-#   The CSP keys and the DB password live in OpenBao, and the modules read them
-#   directly through the vault provider. The only one the matrix holds is the DB
-#   password (a cell has to connect to the target), and even that is fetched on
-#   demand by vault_db_password.
+#   The CSP keys and the DB password live in OpenBao. The CSP keys reach the
+#   providers as environment variables (lib/csp-env.sh, from _in_runner), so they
+#   never enter the state; the rdbms modules read the DB password through the
+#   vault provider. The state is encrypted either way (TF_ENCRYPTION in
+#   docker-compose.yaml), since the instance keeps the password in it.
+#   The only one the matrix holds is the DB password (a cell has to connect to
+#   the target), and even that is fetched on demand by vault_db_password.
 
 if [ -n "${MATRIX_TOFU_SH:-}" ]; then return 0; fi
 MATRIX_TOFU_SH=1
@@ -45,15 +48,31 @@ TOFU_LAST=""
 #   .env is re-read inside the container. The container holds the VAULT_TOKEN it
 #   started with, and up.sh may have written a new one since.
 #   VAULT_ADDR is overwritten with the compose network address - the value in the
-#   env file is the one for the host.
+#   env file is the one for the host. BAO_TOKEN, which the state encryption
+#   (TF_ENCRYPTION) uses to reach the Transit key, follows the same token.
+#
+#   A command that configures providers gets the CSP keys as environment
+#   variables first (lib/csp-env.sh). The others only read the state and skip
+#   the OpenBao lookup.
+#
+#   TF_VAR_password is passed through by name when the caller has set it (see
+#   target_db_create). Only the name is on the docker command line; docker takes
+#   the value from its own environment, so the password is in no file and no
+#   process argument list. When it is unset, nothing is passed.
 _in_runner() {
-	local mod="$1" script="$2"
-	docker exec "$TOFU_RUNNER" bash -c '
+	local mod="$1" script="$2" creds=":"
+	case "$script" in
+	"tofu plan"*|"tofu apply"*|"tofu destroy"*|"tofu refresh"*|"tofu import"*)
+		creds=". /work/scripts/lib/csp-env.sh" ;;
+	esac
+	docker exec -e TF_VAR_password "$TOFU_RUNNER" bash -c '
 		set -euo pipefail
 		set -a; . /work/.env; set +a
 		export VAULT_ADDR=http://openbao:8200
+		export BAO_TOKEN="${VAULT_TOKEN:-${BAO_TOKEN:-}}"
 		mkdir -p /work/.tofu-plugin-cache
 		cd "/work/tofu/'"$mod"'"
+		'"$creds"'
 		'"$script"'
 	' 2>&1
 }
@@ -114,6 +133,8 @@ tofu_init() {
 #   Not passed with -var, because a value crossing docker exec -> bash -c -> tofu
 #   gives quoting three chances to break, and leaves no record of what was
 #   applied. As a file, destroy reuses the very same values.
+#   A password is never put in it: the target database modules get theirs as
+#   TF_VAR_password (target_db_create).
 tofu_vars() {
 	local mod="$1" json="$2"
 	printf '%s\n' "$json" | jq . > "$TOFU_ROOT/tofu/$mod/matrix.auto.tfvars.json"
@@ -245,13 +266,25 @@ assert_db_password() {
 #                                     which exposes no public endpoint, so the
 #                                     matrix host cannot reach it
 #   ncp  mysql postgresql mongodb   — there is no managed MariaDB
+#   alibaba  all four               — RDS for the three relational engines,
+#                                     ApsaraDB for MongoDB (a replica set)
+#   azure  mysql postgresql mongodb — Flexible Server, Cosmos DB for MongoDB
+#                                     vCore; Azure Database for MariaDB was
+#                                     retired on 2025-09-19
+#   gcp  mysql postgresql           — Cloud SQL; no managed MariaDB or MongoDB
 MATRIX_ENGINES_AWS="mysql mariadb postgresql"
 MATRIX_ENGINES_NCP="mysql postgresql mongodb"
+MATRIX_ENGINES_ALIBABA="mysql mariadb postgresql mongodb"
+MATRIX_ENGINES_AZURE="mysql postgresql mongodb"
+MATRIX_ENGINES_GCP="mysql postgresql"
 
 csp_engines() {
 	case "$(lower "$1")" in
 	aws) printf '%s' "$MATRIX_ENGINES_AWS" ;;
 	ncp) printf '%s' "$MATRIX_ENGINES_NCP" ;;
+	alibaba) printf '%s' "$MATRIX_ENGINES_ALIBABA" ;;
+	azure) printf '%s' "$MATRIX_ENGINES_AZURE" ;;
+	gcp)   printf '%s' "$MATRIX_ENGINES_GCP" ;;
 	*)   printf '' ;;
 	esac
 }
@@ -279,10 +312,19 @@ assert_engine_known() {
 	aws:mongodb)
 		fail "AWS has no managed MongoDB this matrix can use."
 		fail "  DocumentDB exposes no public endpoint, so the matrix host cannot reach it,"
-		fail "  and EC2 self-hosting is out of scope. Run it on NCP." ;;
+		fail "  and EC2 self-hosting is out of scope. Run it on NCP, Alibaba or Azure." ;;
 	ncp:mariadb)
 		fail "NCP has no managed MariaDB (self-hosted docker only)."
-		fail "  mariadb columns run on AWS only." ;;
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	azure:mariadb)
+		fail "Azure Database for MariaDB was retired on 2025-09-19."
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	gcp:mariadb)
+		fail "GCP has no managed MariaDB (Cloud SQL offers MySQL, PostgreSQL and SQL Server)."
+		fail "  mariadb columns run on AWS or Alibaba." ;;
+	gcp:mongodb)
+		fail "GCP has no managed MongoDB (Firestore's MongoDB compatibility is not MongoDB)."
+		fail "  mongodb columns run on NCP, Alibaba or Azure." ;;
 	*)
 		fail "unknown engine '$engine' ($csp). This CSP supports: $(csp_engines "$csp")" ;;
 	esac
@@ -301,16 +343,211 @@ _versions_json() {
 	csp="$(lower "$1")"
 	mod="$csp/versions"
 	cache="${MATRIX_TMP:-/tmp}/versions-$csp.json"
+	# Azure: azurerm has no catalogue data source, so the ARM REST API is read
+	# instead (lib/azure-catalog.sh, in the runner) - no tofu module, nothing
+	# applied. Its output has the same shape as the others'.
+	if [ "$csp" = "azure" ] && [ ! -f "$cache" ]; then
+		tofu_init azure/rdbms >/dev/null 2>&1 || true
+		local out
+		out="$(_in_runner azure/rdbms \
+			"AZ_REGION=$(printf '%q' "$(csp_env azure REGION)") bash /work/scripts/lib/azure-catalog.sh")"
+		if printf '%s' "$out" | jq -e . >/dev/null 2>&1; then
+			printf '%s\n' "$out" > "$cache"
+		else
+			jq -nc --arg o "${out:-(empty)}" '{azure_error: {value: ("the catalogue lookup failed: " + $o)}}' > "$cache"
+		fi
+	fi
+	# GCP: google has no catalogue data source either, so the sqladmin REST API
+	# is read (lib/gcp-catalog.sh, in the runner) - no tofu module, nothing applied.
+	if [ "$csp" = "gcp" ] && [ ! -f "$cache" ]; then
+		local gout
+		gout="$(_in_runner gcp/rdbms \
+			"GCP_REGION=$(printf '%q' "$(csp_env gcp REGION)") bash /work/scripts/lib/gcp-catalog.sh")"
+		if printf '%s' "$gout" | jq -e . >/dev/null 2>&1; then
+			printf '%s\n' "$gout" > "$cache"
+		else
+			jq -nc --arg o "${gout:-(empty)}" '{gcp_error: {value: ("the catalogue lookup failed: " + $o)}}' > "$cache"
+		fi
+	fi
 	if [ ! -f "$cache" ]; then
 		tofu_init "$mod" || { echo '{}' > "$cache"; cat "$cache"; return 1; }
+		# Alibaba lists what is sold in one zone for one edition per engine, so
+		# the module is told which.
+		[ "$csp" = "alibaba" ] && tofu_vars "$mod" "$(jq -n \
+			--arg region "$(csp_env alibaba REGION)" --arg zone "$(csp_env alibaba ZONE)" \
+			--arg my "$(alibaba_category mysql)" --arg ma "$(alibaba_category mariadb)" \
+			--arg pg "$(alibaba_category postgresql)" \
+			'{alibaba_region:$region, alibaba_zone:$zone,
+			  mysql_category:$my, mariadb_category:$ma, postgresql_category:$pg}')"
 		if ! tofu_quiet "$mod" apply -auto-approve -input=false; then
 			tofu_report_warn "$csp catalogue lookup failed ($mod)"
 			echo '{}' > "$cache"
 		else
 			tofu_output "$mod" > "$cache"
 		fi
+		# The provider has no MongoDB catalogue on Alibaba; the CLI's answer is
+		# added under the same keys the other engines use.
+		if [ "$csp" = "alibaba" ]; then
+			local mongo merged
+			mongo="$(_alibaba_mongodb_catalog)"
+			merged="$(jq --argjson m "$mongo" '
+				.suggested_versions.value.mongodb = ($m.versions // [])
+				| .mongodb_classes = {value: ($m.classes // {})}
+				| .mongodb_error = {value: ($m.error // "")}' "$cache")" \
+				&& printf '%s\n' "$merged" > "$cache"
+		fi
 	fi
 	cat "$cache"
+}
+
+# ---------------------------------------------------------------------------
+# Alibaba settings — one place for the defaults, so the version and class
+# checks below ask about exactly what tofu/alibaba/rdbms will be told to create.
+# They match the module's own defaults.
+# ---------------------------------------------------------------------------
+
+# alibaba_setting KEY DEFAULT — ALIBABA_<KEY> from .env, or DEFAULT.
+alibaba_setting() {
+	local v
+	v="$(csp_env alibaba "$1")"
+	printf '%s' "${v:-$2}"
+}
+
+# alibaba_category ENGINE — the RDS edition. MariaDB is sold as
+#   HighAvailability only; the other two default to the single-node Basic.
+alibaba_category() {
+	local engine def
+	engine="$(lower "$1")"
+	case "$engine" in
+	mariadb) def="HighAvailability" ;;
+	mongodb) def="" ;;
+	*)       def="Basic" ;;
+	esac
+	alibaba_setting "$(upper "$engine")_CATEGORY" "$def"
+}
+
+# alibaba_instance_class ENGINE
+alibaba_instance_class() {
+	local engine def
+	engine="$(lower "$1")"
+	case "$engine" in
+	mysql)      def="mysql.n2.medium.1" ;;
+	mariadb)    def="mariadb.n2.medium.2c" ;;
+	postgresql) def="pg.n2.medium.1" ;;
+	mongodb)    def="mdb.shard.4x.large.d" ;;
+	esac
+	alibaba_setting "$(upper "$engine")_INSTANCE_CLASS" "$def"
+}
+
+alibaba_mongodb_storage_type() { alibaba_setting MONGODB_STORAGE_TYPE cloud_essd1; }
+
+# ---------------------------------------------------------------------------
+# Azure settings — the same idea: one place for the defaults, matching
+# tofu/azure/rdbms (and tofuenv's), so the SKU check below asks about exactly
+# what the module will be told to create.
+# ---------------------------------------------------------------------------
+azure_setting() {
+	local v
+	v="$(csp_env azure "$1")"
+	printf '%s' "${v:-$2}"
+}
+
+# azure_sku ENGINE — the Flexible Server SKU (MySQL, PostgreSQL).
+#
+#   Not B_Standard_B1ms, although the capabilities API lists it in koreacentral:
+#   a PostgreSQL server on it was refused with SkuNotAvailable after the create
+#   call had been accepted (2026-11-25) - a restriction on the subscription that
+#   the API does not show, so assert_target_versions cannot catch it. MySQL
+#   defaults to the next Burstable size, PostgreSQL to General Purpose.
+azure_sku() {
+	local def
+	case "$(lower "$1")" in
+	postgresql) def="GP_Standard_D2ds_v5" ;;
+	*)          def="B_Standard_B2s" ;;
+	esac
+	azure_setting "$(upper "$1")_SKU" "$def"
+}
+
+# azure_storage_gb ENGINE — MySQL 20 (20-16384), PostgreSQL 32 (a fixed size),
+#   MongoDB vCore 32.
+azure_storage_gb() {
+	local def=32
+	[ "$(lower "$1")" = "mysql" ] && def=20
+	csp_env_int azure "$(upper "$1")_STORAGE_GB" "$def"
+}
+
+azure_mongodb_tier() { azure_setting MONGODB_TIER M30; }
+
+# ---------------------------------------------------------------------------
+# GCP settings — the defaults match tofu/gcp/rdbms (and tofuenv's).
+# ---------------------------------------------------------------------------
+
+# gcp_tier ENGINE — db-custom-1-3840 (1 vCPU / 3.75 GB) for both engines.
+gcp_tier() {
+	local v
+	v="$(csp_env gcp "$(upper "$1")_TIER")"
+	printf '%s' "${v:-db-custom-1-3840}"
+}
+
+gcp_storage_gb() { csp_env_int gcp "$(upper "$1")_STORAGE_GB" 20; }
+alibaba_mongodb_nodes()        { csp_env_int alibaba MONGODB_NODES 3; }
+
+# _alibaba_mongodb_catalog — the MongoDB versions and classes on sale, as
+#   {"versions":[...], "classes":{"7.0":[...]}, "error":""}.
+#
+#   The alicloud provider has no data source for them, so this is the one call
+#   that goes through the Alibaba Cloud CLI in the runner, as tofuenv's
+#   alibaba-db-versions.sh does: a read-only DescribeAvailableResource for a
+#   pay-as-you-go replica set in ALIBABA_ZONE on the configured storage type.
+#   Only what is sold with the configured node count is kept, since a version
+#   or class sold with 3 nodes may not be sold with 1.
+#
+#   The keys come from OpenBao through csp-env.sh, for this call only; the CLI
+#   is not configured and writes nothing. The region is given twice on
+#   purpose: --RegionId is the API's parameter, ALIBABA_CLOUD_REGION_ID the
+#   CLI's own setting, which it refuses to run without.
+_alibaba_mongodb_catalog() {
+	local region zone stype nodes out rc=0
+	region="$(csp_env alibaba REGION)"
+	zone="$(csp_env alibaba ZONE)"
+	stype="$(alibaba_mongodb_storage_type)"
+	nodes="$(alibaba_mongodb_nodes)"
+
+	out="$(_in_runner alibaba/versions "
+		command -v aliyun >/dev/null 2>&1 || exit 3
+		. /work/scripts/lib/csp-env.sh
+		export ALIBABA_CLOUD_REGION_ID=$(printf '%q' "$region")
+		aliyun dds DescribeAvailableResource --RegionId $(printf '%q' "$region") \
+			--ZoneId $(printf '%q' "$zone") --DbType normal \
+			--InstanceChargeType PostPaid --StorageType $(printf '%q' "$stype")
+	")" || rc=$?
+
+	case "$rc" in
+	0) ;;
+	3)
+		jq -nc '{error: "the tofu runner has no Alibaba Cloud CLI (aliyun): it was built before the CLI was added. Rebuild it: docker compose build tofu-runner && ./scripts/up.sh"}'
+		return 0 ;;
+	*)
+		jq -nc --arg o "$out" '{error: ("aliyun dds DescribeAvailableResource failed: " + $o)}'
+		return 0 ;;
+	esac
+
+	local parsed
+	parsed="$(printf '%s' "$out" | jq -c --arg n "$nodes" '
+		[ .SupportedDBTypes.SupportedDBType[]?.AvailableZones.AvailableZone[]?
+		  .SupportedEngineVersions.SupportedEngineVersion[]?
+		  | .Version as $v
+		  | .SupportedEngines.SupportedEngine[]?.SupportedNodeTypes.SupportedNodeType[]?
+		  | select(.NodeType == $n)
+		  | {v: $v, c: [.AvailableResources.AvailableResource[]?.InstanceClass]} ]
+		| group_by(.v) | map({key: .[0].v, value: (map(.c[]) | unique)}) | from_entries
+		| {versions: keys, classes: ., error: ""}' 2>/dev/null)"
+	# An empty answer parses to nothing at all, so it is caught here too.
+	if [ -z "$parsed" ]; then
+		jq -nc --arg o "${out:-(empty)}" '{error: ("the CLI answer could not be read: " + $o)}'
+		return 0
+	fi
+	printf '%s\n' "$parsed"
 }
 
 # rdbms_supported_versions CSP ENGINE — supported versions, one per line, version-sorted.
@@ -401,10 +638,36 @@ assert_target_versions() {
 	csp="$(lower "$1")"; engine="$(lower "$2")"; wanted="$3"
 	available="$(rdbms_supported_versions "$csp" "$engine")"
 
-	if [ "$csp" = "ncp" ]; then
-		# NCP's catalogue is complete - anything not in it is refused outright.
+	if [ "$csp" = "ncp" ] || [ "$csp" = "alibaba" ] || [ "$csp" = "azure" ] || [ "$csp" = "gcp" ]; then
+		# The NCP, Alibaba, Azure and GCP catalogues are complete - anything not in
+		# them is refused outright.
 		if [ -z "$available" ]; then
-			fail "$csp $engine: no supported-version list came back from the NCP catalogue."
+			fail "$csp $engine: no supported-version list came back from the $(upper "$csp") catalogue."
+			if [ "$csp" = "alibaba" ] && [ "$engine" = "mongodb" ]; then
+				fail "  $(_versions_json alibaba | jq -r '.mongodb_error.value // ""')"
+			fi
+			if [ "$csp" = "azure" ]; then
+				local why
+				why="$(_versions_json azure | jq -r '.azure_error.value // ""')"
+				[ -n "$why" ] && fail "  $why"
+				[ "$engine" = "mongodb" ] \
+					&& [ "$(_versions_json azure | jq -r '.azure_mongodb_sold.value')" = "false" ] \
+					&& fail "  Cosmos DB for MongoDB vCore is not sold in AZURE_REGION=$(csp_env azure REGION)."
+				[ "$engine" = "postgresql" ] \
+					&& [ "$(_versions_json azure | jq -r '.azure_pg_restricted.value')" = "Enabled" ] \
+					&& fail "  PostgreSQL Flexible Server is restricted for this subscription in $(csp_env azure REGION)."
+			fi
+			if [ "$csp" = "gcp" ]; then
+				local gwhy
+				gwhy="$(_versions_json gcp | jq -r '.gcp_error.value // ""')"
+				if [ -n "$gwhy" ]; then
+					fail "  $gwhy"
+					case "$gwhy" in
+					SERVICE_DISABLED*|*"has not been used"*|*"is disabled"*)
+						fail "  Enable the Cloud SQL Admin API on the project: gcloud services enable sqladmin.googleapis.com" ;;
+					esac
+				fi
+			fi
 			fail "  Check that credentials are registered (./scripts/up.sh)."
 			return 1
 		fi
@@ -415,9 +678,80 @@ assert_target_versions() {
 		if [ -n "$missing" ]; then
 			fail "$csp $engine: target versions this region does not offer — $missing"
 			fail "  Available: $(printf '%s' "$available" | tr '\n' ' ')"
-			fail "  NCP needs full version strings (8.0.36, not 8.0)."
-			fail "  Fix NCP_$(upper "$engine")_DST_VERSIONS. Nothing was created."
+			if [ "$csp" = "ncp" ]; then
+				fail "  NCP needs full version strings (8.0.36, not 8.0)."
+			elif [ "$csp" = "gcp" ]; then
+				fail "  Cloud SQL versions are written as numbers: MySQL 8.0 / 8.4, PostgreSQL a major (16)."
+			elif [ "$csp" = "azure" ]; then
+				fail "  Azure takes MySQL as 8.0.21 / 8.4 and PostgreSQL as a major (14), listed for"
+				fail "  AZURE_REGION=$(csp_env azure REGION). MongoDB vCore versions are the ones azurerm accepts."
+			else
+				fail "  Alibaba sells version lines (8.0, 14.0), listed for ALIBABA_ZONE=$(csp_env alibaba ZONE)"
+				[ "$engine" = "mongodb" ] \
+					&& fail "  and a replica set of ALIBABA_MONGODB_NODES=$(alibaba_mongodb_nodes) on $(alibaba_mongodb_storage_type)." \
+					|| fail "  and the $(alibaba_category "$engine") edition (ALIBABA_$(upper "$engine")_CATEGORY)."
+			fi
+			fail "  Fix $(upper "$csp")_$(upper "$engine")_DST_VERSIONS. Nothing was created."
 			return 1
+		fi
+		# Alibaba MongoDB: the class as well. tofu/alibaba/rdbms checks an RDS class
+		# at plan time, but the provider has no data source to check a MongoDB one
+		# with, so a wrong one would only fail minutes into the apply.
+		if [ "$csp" = "alibaba" ] && [ "$engine" = "mongodb" ]; then
+			local class sold bad=""
+			class="$(alibaba_instance_class mongodb)"
+			for v in $wanted; do
+				sold="$(_versions_json alibaba | jq -r --arg v "$v" '(.mongodb_classes.value[$v] // []) | join(" ")')"
+				case " $sold " in
+				*" $class "*) ;;
+				*) bad=1; fail "$csp mongodb $v: class $class is not sold with $(alibaba_mongodb_nodes) nodes on $(alibaba_mongodb_storage_type)."
+				   fail "  Sold: ${sold:-(none)}" ;;
+				esac
+			done
+			if [ -n "$bad" ]; then
+				fail "  Fix ALIBABA_MONGODB_INSTANCE_CLASS (or _NODES / _STORAGE_TYPE). Nothing was created."
+				return 1
+			fi
+		fi
+		# Azure MySQL / PostgreSQL: the SKU as well. azurerm does not check a MySQL
+		# sku_name at all, so a SKU not sold would only fail minutes into the apply.
+		if [ "$csp" = "azure" ] && [ "$engine" != "mongodb" ]; then
+			local sku sold bad=""
+			sku="$(azure_sku "$engine")"
+			for v in $wanted; do
+				if [ "$engine" = "mysql" ]; then
+					sold="$(_versions_json azure | jq -r --arg v "$v" '(.azure_mysql_skus.value[$v] // []) | join(" ")')"
+				else
+					sold="$(_versions_json azure | jq -r '(.azure_pg_skus.value // []) | join(" ")')"
+				fi
+				case " $sold " in
+				*" $sku "*) ;;
+				*) bad=1; fail "$csp $engine $v: SKU $sku is not sold in $(csp_env azure REGION)."
+				   fail "  Sold: ${sold:-(none)}" ;;
+				esac
+			done
+			if [ -n "$bad" ]; then
+				fail "  Fix AZURE_$(upper "$engine")_SKU. Nothing was created."
+				return 1
+			fi
+		fi
+		# GCP: a predefined tier as well. A db-custom-<vCPU>-<MB> tier is built to
+		# measure and listed nowhere, so it is left to the apply.
+		if [ "$csp" = "gcp" ]; then
+			local tier sold
+			tier="$(gcp_tier "$engine")"
+			case "$tier" in
+			db-custom-*) ;;
+			*)
+				sold="$(_versions_json gcp | jq -r '(.gcp_tiers.value // []) | join(" ")')"
+				case " $sold " in
+				*" $tier "*) ;;
+				*) fail "$csp $engine: tier $tier is not offered in $(csp_env gcp REGION)."
+				   fail "  Offered: ${sold:-(none)}, or db-custom-<vCPU>-<memory MB>"
+				   fail "  Fix GCP_$(upper "$engine")_TIER. Nothing was created."
+				   return 1 ;;
+				esac ;;
+			esac
 		fi
 		info "$csp $engine target versions confirmed: $wanted"
 		return 0
@@ -448,57 +782,80 @@ assert_target_versions() {
 }
 
 # ---------------------------------------------------------------------------
-# Network — AWS uses the default VPC as is, so there is nothing to do. NCP only.
+# Network — AWS uses the default VPC as is, so there is nothing to do.
+#   NCP and Alibaba have no default network the matrix can use, so a VPC and
+#   one subnet / vSwitch are created (tofu/<csp>/network).
 # ---------------------------------------------------------------------------
 ensure_network() {
-	local csp="$1"
-	[ "$(lower "$csp")" = "ncp" ] || { info "AWS uses the default VPC — there is no network to create."; return 0; }
+	local csp desc
+	csp="$(lower "$1")"
+	case "$csp" in
+	ncp)     desc="VPC + PUBLIC subnet" ;;
+	alibaba) desc="VPC + vSwitch" ;;
+	azure)   info "Azure uses public access with a firewall rule per server — there is no network to create."; return 0 ;;
+	gcp)     info "GCP gives each instance a public IP with an authorized network — there is no network to create."; return 0 ;;
+	*)       info "AWS uses the default VPC — there is no network to create."; return 0 ;;
+	esac
 
-	local mod="ncp/network"
+	local mod="$csp/network"
 	tofu_init "$mod" || return 1
-	tofu_vars "$mod" "$(jq -n \
-		--arg region "$(csp_env ncp REGION)" \
-		--arg zone "$(csp_env ncp ZONE)" \
-		--arg prefix "$MATRIX_NAME_PREFIX" \
-		--arg cidr "$(csp_env ncp VPC_CIDR)" \
-		'{ncp_region:$region, ncp_zone:$zone, name_prefix:$prefix}
-		 + (if $cidr == "" then {} else {ncp_vpc_cidr:$cidr} end)')"
+	if [ "$csp" = "ncp" ]; then
+		tofu_vars "$mod" "$(jq -n \
+			--arg region "$(csp_env ncp REGION)" \
+			--arg zone "$(csp_env ncp ZONE)" \
+			--arg prefix "$MATRIX_NAME_PREFIX" \
+			--arg cidr "$(csp_env ncp VPC_CIDR)" \
+			'{ncp_region:$region, ncp_zone:$zone, name_prefix:$prefix}
+			 + (if $cidr == "" then {} else {ncp_vpc_cidr:$cidr} end)')"
+	else
+		tofu_vars "$mod" "$(jq -n \
+			--arg region "$(csp_env alibaba REGION)" \
+			--arg zone "$(csp_env alibaba ZONE)" \
+			--arg prefix "$MATRIX_NAME_PREFIX" \
+			--arg cidr "$(csp_env alibaba VPC_CIDR)" \
+			'{alibaba_region:$region, alibaba_zone:$zone, name_prefix:$prefix}
+			 + (if $cidr == "" then {} else {alibaba_vpc_cidr:$cidr} end)')"
+	fi
 
 	if tofu_has_state "$mod"; then
 		local existing
 		existing="$(tofu_out_value "$(tofu_output "$mod")" vpc_name)"
 		if [ -n "$existing" ] && [ "$existing" != "${MATRIX_NAME_PREFIX}-vpc" ]; then
-			fail "the existing ncp/network was created under a different prefix."
+			fail "the existing $mod was created under a different prefix."
 			fail "  existing: $existing        current: ${MATRIX_NAME_PREFIX}-vpc"
 			fail "  The rdbms module looks the VPC and subnet up by name, so the lookup comes back empty."
 			fail "  Put MATRIX_NAME_PREFIX back to '${existing%-vpc}', or destroy the network and rebuild it:"
-			fail "    ./scripts/ncp-db-matrix.sh --cleanup"
+			fail "    ./scripts/$csp-db-matrix.sh --cleanup"
 			return 1
 		fi
-		info "ncp/network — already there ($existing)"
+		info "$mod — already there ($existing)"
 		return 0
 	fi
 
-	step "creating ncp/network (VPC + PUBLIC subnet)"
+	step "creating $mod ($desc)"
 	if ! tofu_run "$mod" apply -auto-approve -input=false; then
-		tofu_report "could not create ncp/network"
+		tofu_report "could not create $mod"
 		return 1
 	fi
-	ok "ncp/network ready"
+	ok "$mod ready"
 }
 
 release_network() {
-	local csp="$1" mod="ncp/network"
-	[ "$(lower "$csp")" = "ncp" ] || return 0
+	local csp mod
+	csp="$(lower "$1")"
+	case "$csp" in
+	ncp|alibaba) mod="$csp/network" ;;
+	*) return 0 ;;
+	esac
 	tofu_has_state "$mod" || return 0
-	step "destroying ncp/network"
+	step "destroying $mod"
 	if tofu_run "$mod" destroy -auto-approve -input=false; then
-		ok "ncp/network destroyed"
+		ok "$mod destroyed"
 		return 0
 	fi
 	# The CSP may still be releasing the servers. What was asked for is already
 	# gone, so this is a warning rather than a failure; running again finishes it.
-	tofu_report_warn "could not destroy ncp/network — run again in a moment to finish it."
+	tofu_report_warn "could not destroy $mod — run again in a moment to finish it."
 	return 1
 }
 
@@ -516,6 +873,8 @@ RDBMS_INSTANCE_NO=""
 # group applies cleanly and leaves the port shut.
 RDBMS_ACG_NO=""; RDBMS_ACG_LIST=""
 RDBMS_PRIVATE_DOMAIN=""; RDBMS_PUBLIC_SUBNET=""
+# Azure MongoDB vCore only: the SRV name RDBMS_HOST was resolved from.
+RDBMS_SRV_NAME=""
 
 # rdbms_workspace ENGINE VERSION — the workspace name for one column.
 rdbms_workspace() {
@@ -555,6 +914,104 @@ _ncp_rdbms_vars() {
 		 + (if $user == "" then {} else {db_username:$user} end)'
 }
 
+# _alibaba_rdbms_vars ENGINE VERSION — the class, edition and MongoDB sizing are
+#   always passed, resolved through the alibaba_* helpers, so the module creates
+#   exactly what assert_target_versions checked.
+_alibaba_rdbms_vars() {
+	local engine="$1"
+	jq -n \
+		--arg engine "$engine" --arg version "$2" \
+		--arg region "$(csp_env alibaba REGION)" \
+		--arg zone "$(csp_env alibaba ZONE)" \
+		--arg prefix "$MATRIX_NAME_PREFIX" \
+		--arg db "$ADMIN_DB" \
+		--arg user "$(csp_env alibaba DB_ADMIN_USERNAME)" \
+		--arg cidr "$MATRIX_ALLOWED_CIDR" \
+		--arg class "$(alibaba_instance_class "$engine")" \
+		--arg category "$(alibaba_category "$engine")" \
+		--argjson storage "$(csp_env_int alibaba DB_STORAGE_GB 20)" \
+		--arg stype "$(alibaba_setting DB_STORAGE_TYPE cloud_essd)" \
+		--argjson mstorage "$(csp_env_int alibaba MONGODB_STORAGE_GB 20)" \
+		--arg mstype "$(alibaba_mongodb_storage_type)" \
+		--argjson nodes "$(alibaba_mongodb_nodes)" \
+		'{engine:$engine, engine_version:$version, alibaba_region:$region,
+		  alibaba_zone:$zone, name_prefix:$prefix, db_name:$db, allowed_cidr:$cidr,
+		  instance_class:$class, category:$category,
+		  storage_gb:$storage, storage_type:$stype,
+		  mongodb_storage_gb:$mstorage, mongodb_storage_type:$mstype, mongodb_nodes:$nodes}
+		 + (if $user == "" then {} else {db_username:$user} end)'
+}
+
+# _azure_rdbms_vars ENGINE VERSION — the SKU, storage and MongoDB tier are always
+#   passed, resolved through the azure_* helpers, so the module creates exactly
+#   what assert_target_versions checked.
+_azure_rdbms_vars() {
+	local engine="$1"
+	jq -n \
+		--arg engine "$engine" --arg version "$2" \
+		--arg region "$(csp_env azure REGION)" \
+		--arg prefix "$MATRIX_NAME_PREFIX" \
+		--arg db "$ADMIN_DB" \
+		--arg user "$(csp_env azure DB_ADMIN_USERNAME)" \
+		--arg cidr "$MATRIX_ALLOWED_CIDR" \
+		--arg sku "$(azure_sku "$engine")" \
+		--argjson storage "$(azure_storage_gb "$engine")" \
+		--arg tier "$(azure_mongodb_tier)" \
+		--arg ha "$(azure_setting MONGODB_HIGH_AVAILABILITY Disabled)" \
+		'{engine:$engine, engine_version:$version, azure_region:$region,
+		  name_prefix:$prefix, db_name:$db, allowed_cidr:$cidr,
+		  sku:$sku, storage_gb:$storage,
+		  mongodb_tier:$tier, mongodb_high_availability:$ha}
+		 + (if $user == "" then {} else {db_username:$user} end)'
+}
+
+# _gcp_rdbms_vars ENGINE VERSION — the tier and storage are always passed,
+#   resolved through the gcp_* helpers. The project is not: csp-env.sh exports
+#   it as TF_VAR_gcp_project_id with the service account.
+_gcp_rdbms_vars() {
+	local engine="$1"
+	jq -n \
+		--arg engine "$engine" --arg version "$2" \
+		--arg region "$(csp_env gcp REGION)" \
+		--arg prefix "$MATRIX_NAME_PREFIX" \
+		--arg db "$ADMIN_DB" \
+		--arg user "$(csp_env gcp DB_ADMIN_USERNAME)" \
+		--arg cidr "$MATRIX_ALLOWED_CIDR" \
+		--arg tier "$(gcp_tier "$engine")" \
+		--argjson storage "$(gcp_storage_gb "$engine")" \
+		'{engine:$engine, engine_version:$version, gcp_region:$region,
+		  name_prefix:$prefix, db_name:$db, allowed_cidr:$cidr,
+		  tier:$tier, storage_gb:$storage}
+		 + (if $user == "" then {} else {db_username:$user} end)'
+}
+
+# _resolve_srv NAME — "HOST PORT" for the mongodb+srv:// name NAME, from its
+#   _mongodb._tcp SRV record, resolved with dig in the tofu runner.
+#
+#   Azure's MongoDB vCore hands out only a mongodb+srv:// string, and data-mig
+#   assembles mongodb://host:port itself (always with directConnection=true),
+#   so the matrix resolves the name to what data-mig can take. The record can
+#   lag the cluster by a little, so it is retried for SRV_RESOLVE_TIMEOUT
+#   seconds (default 180).
+_resolve_srv() {
+	local name="$1" deadline line
+	deadline=$(( $(date +%s) + ${SRV_RESOLVE_TIMEOUT:-180} ))
+	while :; do
+		# "priority weight port target." - the lowest priority first.
+		line="$(docker exec "$TOFU_RUNNER" dig +short SRV "_mongodb._tcp.$name" 2>/dev/null \
+			| sort -n -k1,1 -k2,2r | head -1)"
+		if [ -n "$line" ]; then
+			set -- $line
+			if [ -n "${3:-}" ] && [ -n "${4:-}" ]; then
+				printf '%s %s' "${4%.}" "$3"
+				return 0
+			fi
+		fi
+		[ "$(date +%s)" -ge "$deadline" ] && return 1
+		sleep 10
+	done
+}
+
 # _rdbms_read CSP — read the outputs into RDBMS_*.
 _rdbms_read() {
 	local csp="$1" mod out
@@ -578,6 +1035,23 @@ _rdbms_read() {
 	RDBMS_SECURE_TRANSPORT="$(tofu_out_value "$out" secure_transport)"
 	RDBMS_PRIVATE_DOMAIN="$(tofu_out_value "$out" private_domain)"
 	RDBMS_PUBLIC_SUBNET="$(tofu_out_value "$out" public_subnet)"
+
+	# Azure MongoDB vCore: host is an SRV name, resolved to the host and port
+	# everything downstream connects to (see _resolve_srv). The SRV name is kept
+	# for the log.
+	RDBMS_SRV_NAME=""
+	if [ "$(tofu_out_value "$out" host_is_srv)" = "true" ] && [ -n "$RDBMS_HOST" ]; then
+		local resolved
+		RDBMS_SRV_NAME="$RDBMS_HOST"
+		if ! resolved="$(_resolve_srv "$RDBMS_SRV_NAME")"; then
+			warn "the SRV record of $RDBMS_SRV_NAME did not resolve within ${SRV_RESOLVE_TIMEOUT:-180}s."
+			RDBMS_HOST=""; RDBMS_PORT=""; RDBMS_ENDPOINT=""
+			return 1
+		fi
+		RDBMS_HOST="${resolved% *}"
+		RDBMS_PORT="${resolved#* }"
+	fi
+
 	RDBMS_ENDPOINT="${RDBMS_HOST:+$RDBMS_HOST:$RDBMS_PORT}"
 	[ -n "$RDBMS_HOST" ]
 }
@@ -625,11 +1099,13 @@ create_rdbms() {
 	tofu_init "$mod" || return 1
 	tofu_workspace "$mod" "$ws" || return 1
 
-	if [ "$csp" = "aws" ]; then
-		tofu_vars "$mod" "$(_aws_rdbms_vars "$csp_engine" "$version")"
-	else
-		tofu_vars "$mod" "$(_ncp_rdbms_vars "$csp_engine" "$version")"
-	fi
+	case "$csp" in
+	aws)     tofu_vars "$mod" "$(_aws_rdbms_vars "$csp_engine" "$version")" ;;
+	alibaba) tofu_vars "$mod" "$(_alibaba_rdbms_vars "$csp_engine" "$version")" ;;
+	azure)   tofu_vars "$mod" "$(_azure_rdbms_vars "$csp_engine" "$version")" ;;
+	gcp)     tofu_vars "$mod" "$(_gcp_rdbms_vars "$csp_engine" "$version")" ;;
+	*)       tofu_vars "$mod" "$(_ncp_rdbms_vars "$csp_engine" "$version")" ;;
+	esac
 
 	if tofu_has_state "$mod"; then
 		if [ "${REUSE_INSTANCE:-1}" != "1" ]; then
@@ -750,11 +1226,13 @@ cleanup_all_workspaces() {
 	# A cell module may have died halfway - cell-level resources are collected too.
 	# init comes first: with state but no provider, destroy cannot even start.
 	local cell_mod
-	for cell_mod in pg-target my-target ncp-target; do
+	for cell_mod in pg-target my-target ncp-target alibaba-target; do
 		tofu_init "$cell_mod" >/dev/null 2>&1 || true
 		if tofu_has_state "$cell_mod"; then
 			sub "reclaiming leftover $cell_mod"
-			tofu_run "$cell_mod" destroy -auto-approve -input=false \
+			# my-target / pg-target take the password as TF_VAR_password.
+			TF_VAR_password="$(vault_db_password "$csp")" \
+				tofu_run "$cell_mod" destroy -auto-approve -input=false \
 				|| tofu_report_warn "could not reclaim $cell_mod"
 		fi
 	done
@@ -790,6 +1268,14 @@ cleanup_all_workspaces() {
 PG_CAN_CREATE=""; PG_CAN_GRANT=""; PG_CAN_CREATEDB=""; PG_CAN_CREATE_SCHEMA=""
 PG_PUBLIC_ACL=""; PG_DB_OWNER=""
 PG_GRANT_EFFECTIVE="false"
+# Why PG_GRANT_EFFECTIVE is what it is, for the log only (the module and the
+# result JSON take PG_GRANT_EFFECTIVE). false alone read like a failure, while it
+# also means the GRANT was simply not needed.
+#   not needed    the account can already create in public
+#   issued        public is closed, and a GRANT is issued per cell
+#   not possible  public is closed, and no GRANT can be issued
+#   unknown       the privilege query failed
+PG_GRANT_REASON="unknown"
 
 # The schema a cell's data is restored into. Empty means schema public, which is
 # what a migration normally uses. It is filled in by target_db_probe when public
@@ -856,6 +1342,7 @@ SELECT has_schema_privilege(current_user,'public','CREATE'),
 		warn "the privilege query failed — running the probe without a GRANT."
 		printf '%s\n' "$out" | sed 's/^/      /' >&2
 		PG_GRANT_EFFECTIVE="false"
+		PG_GRANT_REASON="unknown"
 
 # The schema a cell's data is restored into. Empty means schema public, which is
 # what a migration normally uses. It is filled in by target_db_probe when public
@@ -881,6 +1368,7 @@ PG_TARGET_SCHEMA=""
 
 	if [ "$PG_CAN_CREATE" = "t" ]; then
 		PG_GRANT_EFFECTIVE="false"
+		PG_GRANT_REASON="not needed"
 
 # The schema a cell's data is restored into. Empty means schema public, which is
 # what a migration normally uses. It is filled in by target_db_probe when public
@@ -890,12 +1378,14 @@ PG_TARGET_SCHEMA=""
 		ok "it can already create in public — no GRANT needed."
 	elif [ "$PG_CAN_GRANT" = "t" ]; then
 		PG_GRANT_EFFECTIVE="true"
+		PG_GRANT_REASON="issued"
 		ok "public is closed but a GRANT can be issued — granted per cell."
 	else
 		# A GRANT needs the schema's owner, or membership of the owner role. With
 		# neither there is no way to issue one, so this stays false and the probe's
 		# table creation is what catches it.
 		PG_GRANT_EFFECTIVE="false"
+		PG_GRANT_REASON="not possible"
 
 # The schema a cell's data is restored into. Empty means schema public, which is
 # what a migration normally uses. It is filled in by target_db_probe when public
@@ -948,16 +1438,20 @@ PG_TARGET_SCHEMA=""
 #                                  also takes an owner, which removes the schema
 #                                  public problem instead of working around it.
 #
-#   MongoDB has no CREATE DATABASE on either CSP, so it has no module at all.
+#     alibaba  alibaba-target      the CSP API too (alicloud_db_database), the way
+#                                  tofuenv creates its Alibaba databases. On
+#                                  PostgreSQL it takes the owner (DBOwner).
+#
+#   MongoDB has no CREATE DATABASE on any CSP, so it has no module at all.
 target_db_module() {
 	local csp="$(lower "$1")" engine="$(lower "$2")"
 	case "$engine" in
 	mongodb) printf ''; return ;;
 	esac
-	if [ "$csp" = "ncp" ]; then
-		printf 'ncp-target'
-		return
-	fi
+	case "$csp" in
+	ncp)     printf 'ncp-target'; return ;;
+	alibaba) printf 'alibaba-target'; return ;;
+	esac
 	case "$engine" in
 	postgresql)     printf 'pg-target' ;;
 	mysql|mariadb)  printf 'my-target' ;;
@@ -965,7 +1459,11 @@ target_db_module() {
 	esac
 }
 
-# _target_db_vars ENGINE PASS "DB1 DB2 ..." — the tfvars JSON for the module.
+# _target_db_vars CSP ENGINE "DB1 DB2 ..." — the tfvars JSON for the module.
+#
+#   The password is not in it. The file stays on disk after the cell, so the
+#   password goes to my-target / pg-target as TF_VAR_password instead (see
+#   target_db_create).
 #
 #   No TLS setting is passed. TARGET_TLS_MODE is a condition of the migration,
 #   carried in the connection centipede makes; these modules only create the
@@ -974,7 +1472,7 @@ target_db_module() {
 #   to the setup made NCP Cloud DB for MySQL, which offers no TLS at all, SKIP
 #   every column instead of reporting how its migrations went.
 _target_db_vars() {
-	local csp="$1" engine="$2" pass="$3" dbs="$4" json
+	local csp="$1" engine="$2" dbs="$3" json
 	json="$(printf '%s\n' $dbs | jq -R . | jq -sc .)"
 
 	# NCP: the CSP API, addressed by the service instance number. No host, port or
@@ -989,22 +1487,33 @@ _target_db_vars() {
 		return
 	fi
 
+	# Alibaba: the RDS API as well, addressed by the instance ID.
+	if [ "$(lower "$csp")" = "alibaba" ]; then
+		jq -n \
+			--arg engine "$(lower "$engine")" --arg no "$RDBMS_INSTANCE_NO" \
+			--argjson dbs "$json" --arg owner "$RDBMS_USER" \
+			--arg region "$(csp_env alibaba REGION)" \
+			'{engine:$engine, instance_no:$no, databases:$dbs, owner:$owner}
+			 + (if $region == "" then {} else {alibaba_region:$region} end)'
+		return
+	fi
+
 	if [ "$(lower "$engine")" = "postgresql" ]; then
 		jq -n \
 			--arg host "$RDBMS_HOST" --argjson port "${RDBMS_PORT:-5432}" \
-			--arg user "$RDBMS_USER" --arg pass "$pass" \
+			--arg user "$RDBMS_USER" \
 			--arg admin "$RDBMS_ADMIN_DB" --argjson dbs "$json" \
 			--arg template "${PG_TARGET_TEMPLATE:-template1}" \
 			--argjson grant "$PG_GRANT_EFFECTIVE" \
-			'{host:$host, port:$port, username:$user, password:$pass,
+			'{host:$host, port:$port, username:$user,
 			  admin_database:$admin, databases:$dbs,
 			  template:$template, grant_public:$grant}'
 	else
 		jq -n \
 			--arg host "$RDBMS_HOST" --argjson port "${RDBMS_PORT:-3306}" \
-			--arg user "$RDBMS_USER" --arg pass "$pass" \
+			--arg user "$RDBMS_USER" \
 			--argjson dbs "$json" \
-			'{host:$host, port:$port, username:$user, password:$pass,
+			'{host:$host, port:$port, username:$user,
 			  databases:$dbs}'
 	fi
 }
@@ -1024,30 +1533,47 @@ target_db_create() {
 		return 0
 	fi
 
+	# The password reaches my-target / pg-target as TF_VAR_password, set for
+	# these calls only. The assignment in front of a function call is exported
+	# to what the function runs (docker exec -e TF_VAR_password in _in_runner)
+	# and gone when it returns. ncp-target declares no password and ignores it.
 	pass="$(vault_db_password "$csp")"
 	tofu_init "$mod" || return 1
-	tofu_vars "$mod" "$(_target_db_vars "$csp" "$engine" "$pass" "$dbs")"
+	tofu_vars "$mod" "$(_target_db_vars "$csp" "$engine" "$dbs")"
 
 	# Leftovers from a previous cell go first. data-mig requires the target to
 	# exist and be empty, so anything left behind fails as target-not-empty.
-	tofu_quiet "$mod" destroy -auto-approve -input=false || true
+	TF_VAR_password="$pass" tofu_quiet "$mod" destroy -auto-approve -input=false || true
 
-	if ! tofu_quiet "$mod" apply -auto-approve -input=false; then
+	if ! TF_VAR_password="$pass" tofu_quiet "$mod" apply -auto-approve -input=false; then
 		tofu_report "could not create the target database: $dbs"
 		explain_insecure_transport "$TOFU_OUT" "$csp"
 		return 1
 	fi
 
-	if [ "$(lower "$engine")" = "postgresql" ]; then
+	if [ "$mod" = "alibaba-target" ]; then
+		# Through the RDS API: an owner (DBOwner) on PostgreSQL, utf8mb4 on MySQL /
+		# MariaDB, no template and no GRANT.
+		if [ "$(lower "$engine")" = "postgresql" ]; then
+			info "target database created: $dbs  (owner $RDBMS_USER, via the Alibaba API)"
+		else
+			info "target database created: $dbs  (utf8mb4, via the Alibaba API)"
+		fi
+	elif [ "$(lower "$engine")" = "postgresql" ]; then
 		if [ "$mod" = "ncp-target" ]; then
 			# ncp-target creates through the CSP API, which takes an owner and no
 			# template, and issues no GRANT - so neither of those is reported here.
 			info "target database created: $dbs  (owner $RDBMS_USER, via the NCP API)"
 		else
-			info "target database created: $dbs  (owner $RDBMS_USER, template ${PG_TARGET_TEMPLATE:-template1}, public GRANT=$PG_GRANT_EFFECTIVE)"
+			info "target database created: $dbs  (owner $RDBMS_USER, template ${PG_TARGET_TEMPLATE:-template1}, public GRANT: $PG_GRANT_REASON)"
 		fi
+	elif [ "$mod" = "ncp-target" ]; then
+		# ncloud_mysql_databases takes a name only, so the database gets the
+		# instance's default character set.
+		info "target database created: $dbs  (instance default charset, via the NCP API)"
 	else
-		info "target database created: $dbs  (instance default charset; setup connected on the best transport the server offers)"
+		# my-target states both (tofu/my-target/main.tf).
+		info "target database created: $dbs  (utf8mb4 / utf8mb4_general_ci)"
 	fi
 	return 0
 }
@@ -1063,7 +1589,9 @@ target_db_drop() {
 		return 0
 	fi
 
-	tofu_quiet "$mod" destroy -auto-approve -input=false || {
+	# destroy needs the password as much as apply does (see target_db_create).
+	TF_VAR_password="$(vault_db_password "$csp")" \
+		tofu_quiet "$mod" destroy -auto-approve -input=false || {
 		tofu_report_warn "could not drop the target database: $dbs"
 		return 1
 	}
@@ -1236,6 +1764,6 @@ explain_insecure_transport() {
 		fail "    parameter group, on AWS only. Currently: ${AWS_TARGET_SECURE_TRANSPORT:-csp-default}"
 		fail "    ⚠ A result obtained that way is not a result against CSP defaults."
 	else
-		fail "    On NCP the matrix cannot switch this parameter off — there is no API for it."
+		fail "    On $(upper "${2:-this CSP}") the matrix cannot switch this parameter off — there is no API for it."
 	fi
 }

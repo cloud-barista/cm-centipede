@@ -6,11 +6,11 @@ target is object storage prepared with **cm-beetle**. The outcome is reported
 as a matrix.
 
 ```
-  bucket \ csp   │ aws          ncp
-  ───────────────┼──────────────────────────
-  raw-data       │ PASS 12s     PASS 18s
-  images         │ PASS 21s     FAIL 4s
-  logs           │ PASS 7s      PASS 9s
+  bucket \ csp   │ aws          ncp          alibaba      azure        gcp
+  ───────────────┼─────────────────────────────────────────────────────────────────
+  raw-data       │ PASS 12s     PASS 18s     PASS 15s     PASS 14s     PASS 13s
+  images         │ PASS 21s     FAIL 4s      PASS 19s     PASS 22s     PASS 20s
+  logs           │ PASS 7s      PASS 9s      PASS 8s      PASS 9s      PASS 8s
 ```
 
 The migration itself is **cm-centipede**, driven over its REST API, with
@@ -92,14 +92,46 @@ bar: cm-beetle must be able to create object storage on that CSP.
 against the answer before anything is created. `./scripts/os-support.sh` prints
 it on its own.
 
-That is the one place this folder is simpler than `beetle-db-test`, which has to
-keep a hand-written `BEETLE_ENGINES_<CSP>` table because cb-tumblebug's capability
-endpoint pins `dbEngine` to `mysql` and cannot be asked the question at all.
+That is the one place this folder is simpler than `beetle-db-test`, which keeps a
+hand-written `BEETLE_ENGINES_<CSP>` table of its own.
 
-`.env.example` ships `OS_CSPS="aws ncp"`. cb-tumblebug's own table
-(`cspSupportingObjectStorage`) also lists azure, gcp, alibaba, tencent, ibm,
-openstack, nhn and kt; whether beetle can reach them is what the support endpoint
-answers on the day.
+`.env.example` ships `OS_CSPS="aws ncp alibaba azure gcp"`. cb-tumblebug's own
+table (`cspSupportingObjectStorage`) also lists tencent, ibm, openstack, nhn and
+kt; whether beetle can reach them is what the support endpoint answers on the
+day.
+
+### What a PASS proves, per CSP
+
+Every column runs the same cell — the same beetle calls, the same presigned
+PUTs, the same validation. What differs is the ETag the CSP reports, and the
+ETag is what validation compares:
+
+| CSP | Destination ETag | A PASS means |
+|---|---|---|
+| aws, ncp, gcp | lower-case MD5, like MinIO's | every object matched by **content** |
+| alibaba | **upper-case** MD5 | every object matched by **content** — centipede compares ETags case-insensitively |
+| azure | `0x8D…`, an opaque version stamp | every object matched by **size only** |
+
+On azure, centipede cannot read anything from the ETag, so it records a warning
+(`N object(s) matched by size but not content-verified`) and still passes. A
+warning does not change `validationStatus`, so the cell is a PASS. Its detail
+says how many objects were checked by size only, so it is not mistaken for a
+content-verified PASS:
+
+```
+validation passed (9 objects, 9 size-only)
+```
+
+The two other CSP-specific parts are credentials, and both are cb-tumblebug's,
+registered by `make init`:
+
+- **azure** — the bucket is a Blob container in the storage account registered
+  with the Azure credential, so it lives in that account's region rather than
+  necessarily in `AZURE_REGION`, which only names the connection. The presigned
+  PUT needs `x-ms-blob-type: BlockBlob`, which cb-tumblebug hands over with the
+  URL and data-mig sends.
+- **gcp** — Cloud Storage is reached through its S3-compatible API, which takes
+  the HMAC keys registered with the GCP credential, not the service account key.
 
 ---
 
@@ -259,6 +291,17 @@ strips each side's prefix and compares the resulting relative-key → ETag maps,
 reporting three kinds of finding: an object missing in the destination, an object
 in the destination the source does not have, and an ETag that differs.
 
+**Validation waits `VALIDATION_SETTLE_SEC` (3s) before it starts.** The
+destination is listed through cb-tumblebug, which caches its call to cb-spider
+for 2 seconds per URL (`ShortDuration` in `src/core/common/client/client.go`).
+Step 1 reads the new bucket back while it is still empty, and that read primes
+the cache. A small bucket uploads and reaches validation inside the 2 seconds,
+and is then compared with the empty cached listing — every object reads as
+`object missing in destination` although the bucket holds them. A caller cannot
+get past the cache, because its key is the cb-spider URL, so the matrix waits it
+out instead. Seen on azure, where a container is ready in under a second, but
+any CSP that creates a bucket fast enough would show it.
+
 > ⚠ ETag equality is only meaningful while both sides upload in a single part.
 > Every object in this seed is at most 512 KB, so it is. A much larger seed would
 > start producing multipart ETags, which are not comparable across
@@ -336,14 +379,14 @@ CLI option  >  real shell variable  >  .env  >  script default
 
 | Key | Default | What it does |
 |---|---|---|
-| `OS_CSPS` | `aws ncp` | the columns — checked against beetle's support matrix before anything is created |
+| `OS_CSPS` | `aws ncp alibaba azure gcp` | the columns — checked against beetle's support matrix before anything is created |
 | `OS_SRC_BUCKETS` | the six above | the rows, and what the source seeds |
 | `BEETLE_URL` / `TUMBLEBUG_URL` | `:8056/beetle` / `:1323/tumblebug` | where the preparer answers |
 | `HB_BASE` / `CP_BASE` | `:8081` / `:8085` | where cm-honeybee and cm-centipede answer |
 | `BEETLE_USERNAME` / `_PASSWORD`, `TUMBLEBUG_USERNAME` / `_PASSWORD`, `CP_USER` / `CP_PASS` | `ChangeMe` | API credentials; no script default. Must be changed, empty allowed |
 | `MATRIX_NS` | `cpbos01` | the cb-tumblebug namespace — this folder's own |
 | `MATRIX_NAME_PREFIX` | `cpbos` | 2-6 chars; every bucket is `<prefix>-<csp>-os-<bucket>`, and `--cleanup` matches on it |
-| `<CSP>_REGION` | | must match the region the connection was registered under |
+| `<CSP>_REGION` | one per CSP in `.env.example` | must match the region the connection was registered under |
 | `HOST_IP` | `127.0.0.1` | how honeybee reaches the source container's published port |
 | `MINIO_SRC_API_PORT` | `33900` | published S3 port (console `33901`, SSH `33922`) |
 | `MINIO_ROOT_USER` / `_PASSWORD` | `minioadmin` / `ChangeMe` | the MinIO root account, read by `minio.service` at start. Password has no default, must be changed, 8+ characters |
@@ -353,6 +396,7 @@ CLI option  >  real shell variable  >  .env  >  script default
 | `KEEP_SOURCE` | `0` | `1` leaves the MinIO container running |
 | `BUCKET_TIMEOUT` | `300` | waiting for cm-beetle to create a bucket |
 | `POLL_INTERVAL` | `5` | centipede's polling |
+| `VALIDATION_SETTLE_SEC` | `3` | wait before validation, past cb-tumblebug's 2-second listing cache — see [one cell, step by step](#one-cell-step-by-step) |
 
 ### Reclaiming what a run left
 

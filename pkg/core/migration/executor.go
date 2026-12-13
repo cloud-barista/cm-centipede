@@ -296,8 +296,10 @@ func countPlanItems(plan targetmodel.TargetDataMigrationModel) int64 {
 	return total
 }
 
-// Cancel signals the running migration to stop. The Execute goroutine sets
-// Migration.Status = "cancelled" after the current item completes.
+// Cancel signals the running migration to stop. The item in progress is
+// interrupted and the items after it are skipped; the Execute goroutine sets
+// Migration.Status = "cancelled" once that transfer has stopped, so the status
+// can still read "running" for a moment after Cancel returns.
 // Returns an error if the migration is not currently running.
 func (e *Executor) Cancel(migrationID string) error {
 	e.mu.Lock()

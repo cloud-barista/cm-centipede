@@ -255,6 +255,7 @@ prepare_database_engine() {
 
     rec="$(recommend_rdbms "$CSP" "$engine")"
     body="$(inject_rdbms_target "$rec" "$CSP" "$name")"
+    assert_rdbms_version "$CSP" "$body"
 
     # Read from the request rather than from the recommendation, because the two
     # no longer agree: publicAccess, backupRetentionDays and (on NCP)
@@ -316,6 +317,7 @@ prepare_database() {
         assert_engine_known "$engine" "$CSP"
         assert_engine_supported "$CSP" "$engine"
     done
+    assert_db_zone "$CSP"
 
     ensure_shared_network
 
