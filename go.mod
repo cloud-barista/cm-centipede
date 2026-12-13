@@ -7,7 +7,7 @@ require (
 	github.com/cloud-barista/cm-centipede/dmdl v0.1.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/google/uuid v1.6.0
-	github.com/labstack/echo/v4 v4.16.1
+	github.com/labstack/echo/v4 v4.16.3
 	github.com/rs/zerolog v1.33.0
 	github.com/spf13/viper v1.20.1
 	github.com/swaggo/echo-swagger v1.5.2
