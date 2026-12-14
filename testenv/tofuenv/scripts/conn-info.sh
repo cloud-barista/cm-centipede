@@ -27,6 +27,9 @@
 #     environment to show it. The one .env selects is listed first, marked *.
 #     Modules without resources are left out. Sensitive outputs are only revealed
 #     with --reveal, using 'tofu output -raw'.
+#     Azure MongoDB vCore is the one exception to "state only": its mongodb_host
+#     is an SRV name, and the host and port it resolves to are looked up in DNS
+#     (see scripts/lib/azure-mongo.sh).
 # ==============================================================================
 set -euo pipefail
 
@@ -84,6 +87,8 @@ fi
 
 # shellcheck source=./lib/workspace.sh
 . "$SCRIPT_DIR/lib/workspace.sh"
+# shellcheck source=./lib/azure-mongo.sh
+. "$SCRIPT_DIR/lib/azure-mongo.sh"
 
 # CSP and WS_PREFIX name the environment being shown; the loop at the bottom sets
 # them for each one, and ws_exec reads WS_PREFIX.
@@ -152,6 +157,9 @@ show_resource() {
 
     if [ "$CSP" = "ncp" ] && [ "$res" = "database" ]; then
         warn_missing_public_domain "$module"
+    fi
+    if [ "$CSP" = "azure" ] && [ "$res" = "database" ]; then
+        show_azure_mongo_direct "$module"
     fi
 
     if [ "$REVEAL" -eq 1 ]; then

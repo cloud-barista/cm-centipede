@@ -757,7 +757,13 @@ are DNS names unique across Azure, so they carry a random suffix kept in state.
 
 MongoDB vCore hands out a `mongodb+srv://` connection string with TLS required. The
 module outputs it as `mongodb_uri` and `gen-data.sh` passes it to gendata as is, instead
-of a host and port. MySQL's `log_bin_trust_function_creators` is ON by default on Azure,
+of a host and port. Its host (`mongodb_host`) has an SRV record and no address, so a
+client that takes `mongodb://host:port` - cm-centipede does - fails on it with
+"no such host". `prepare.sh` and `conn-info.sh` resolve the SRV record and print the
+host and port behind it as `mongodb_direct_host` / `mongodb_direct_port` (the port
+comes from the SRV record, TLS required): use those for cm-centipede. A runner built
+before this needs `docker compose build tofu-runner && ./scripts/up.sh` to get `dig`.
+MySQL's `log_bin_trust_function_creators` is ON by default on Azure,
 so the fixture's functions and triggers load with no parameter set.
 
 **GCP** — the same three resources, in any order, once the project is set up as in

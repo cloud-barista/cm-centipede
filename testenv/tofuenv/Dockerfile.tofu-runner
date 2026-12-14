@@ -1,6 +1,6 @@
 # OpenTofu runner (a long-lived container)
-#   Ships tofu, the Alibaba Cloud CLI (aliyun), curl, jq, git, openssh-client and bash.
-#   scripts/*.sh run their tofu commands in this container through docker exec.
+#   Ships tofu, the Alibaba Cloud CLI (aliyun), curl, jq, git, openssh-client, dig
+#   and bash. scripts/*.sh run their tofu commands in this container through docker exec.
 FROM debian:12-slim
 
 # Override the version at build time if needed: --build-arg TOFU_VERSION=1.9.1
@@ -11,8 +11,10 @@ ARG TARGETARCH=amd64
 # with it (DescribeAvailableResource). --build-arg ALIYUN_CLI_VERSION=x.y.z
 ARG ALIYUN_CLI_VERSION=3.5.2
 
+# dnsutils (dig) resolves the SRV record behind Azure MongoDB vCore's
+# mongodb+srv:// name, for prepare.sh and conn-info.sh (scripts/lib/azure-mongo.sh).
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        curl unzip ca-certificates bash jq git openssh-client \
+        curl unzip ca-certificates bash jq git openssh-client dnsutils \
     && rm -rf /var/lib/apt/lists/*
 
 # Install OpenTofu by extracting just the tofu binary from the release zip.
