@@ -159,6 +159,37 @@ func RootPath() string {
 	return filepath.Join(home, ".cm-centipede")
 }
 
+// defaults mirrors every value shipped in conf/cm-centipede.yaml except the
+// credentials, so that running without the file behaves as running with it.
+// The credentials have no default: the operator has to choose them. Keep the
+// two in step when either changes.
+var defaults = map[string]any{
+	"centipede.self.endpoint":           "localhost:8085",
+	"centipede.honeybee.endpoint":       "http://localhost:8081",
+	"centipede.honeybee.privateKeyPath": "~/.cm-honeybee/honeybee.key",
+	"centipede.beetle.endpoint":         "http://localhost:8056",
+	"centipede.tumblebug.endpoint":      "http://localhost:1323",
+	"centipede.api.allow.origins":       "*",
+	"centipede.api.auth.enabled":        true,
+	"centipede.api.auth.mode":           "basic",
+	"centipede.api.rateLimit":           20,
+	"centipede.db.type":                 DBTypePostgres,
+	"centipede.db.sqlite.path":          "./db/cm-centipede.db",
+	"centipede.db.postgres.endpoint":    "localhost:5432",
+	"centipede.db.postgres.database":    "centipede",
+	"centipede.db.postgres.user":        "centipede",
+	"centipede.db.postgres.sslmode":     "disable",
+	"centipede.migration.stagingDir":    "",
+	"centipede.migration.concurrency":   0,
+	"centipede.logfile.path":            "./log/cm-centipede.log",
+	"centipede.logfile.maxsize":         1000,
+	"centipede.logfile.maxbackups":      3,
+	"centipede.logfile.maxage":          30,
+	"centipede.loglevel":                "info",
+	"centipede.logwriter":               "both",
+	"centipede.node.env":                "development",
+}
+
 // Init loads configuration from the YAML file and applies environment variable overrides.
 func Init() {
 	v := viper.New()
@@ -169,6 +200,13 @@ func Init() {
 
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
+
+	// Without these, a key the config file does not set falls to its Go zero
+	// value, and some zeros are harmful: auth.enabled false opens the API, a
+	// rateLimit of 0 refuses every request.
+	for key, value := range defaults {
+		v.SetDefault(key, value)
+	}
 
 	// Explicit env bindings. AutomaticEnv alone does not bind a key that never
 	// appears in a config file, so every override is registered by name here.
@@ -181,7 +219,12 @@ func Init() {
 	_ = v.BindEnv("centipede.tumblebug.endpoint", "CENTIPEDE_TUMBLEBUG_ENDPOINT")
 	_ = v.BindEnv("centipede.tumblebug.username", "CENTIPEDE_TUMBLEBUG_USERNAME")
 	_ = v.BindEnv("centipede.tumblebug.password", "CENTIPEDE_TUMBLEBUG_PASSWORD")
+	_ = v.BindEnv("centipede.api.allow.origins", "CENTIPEDE_API_ALLOW_ORIGINS")
 	_ = v.BindEnv("centipede.api.auth.enabled", "CENTIPEDE_API_AUTH_ENABLED")
+	_ = v.BindEnv("centipede.api.auth.mode", "CENTIPEDE_API_AUTH_MODE")
+	_ = v.BindEnv("centipede.api.username", "CENTIPEDE_API_USERNAME")
+	_ = v.BindEnv("centipede.api.password", "CENTIPEDE_API_PASSWORD")
+	_ = v.BindEnv("centipede.api.rateLimit", "CENTIPEDE_API_RATE_LIMIT")
 	_ = v.BindEnv("centipede.db.type", "CENTIPEDE_DB_TYPE")
 	_ = v.BindEnv("centipede.db.sqlite.path", "CENTIPEDE_DB_SQLITE_PATH")
 	_ = v.BindEnv("centipede.db.postgres.endpoint", "CENTIPEDE_DB_POSTGRES_ENDPOINT")
@@ -192,7 +235,13 @@ func Init() {
 	_ = v.BindEnv("centipede.migration.stagingDir", "CENTIPEDE_MIGRATION_STAGING_DIR")
 	_ = v.BindEnv("centipede.migration.concurrency", "CENTIPEDE_MIGRATION_CONCURRENCY")
 	_ = v.BindEnv("centipede.encryption.secretKey", "CENTIPEDE_ENCRYPTION_SECRET_KEY")
+	_ = v.BindEnv("centipede.logfile.path", "CENTIPEDE_LOGFILE_PATH")
+	_ = v.BindEnv("centipede.logfile.maxsize", "CENTIPEDE_LOGFILE_MAXSIZE")
+	_ = v.BindEnv("centipede.logfile.maxbackups", "CENTIPEDE_LOGFILE_MAXBACKUPS")
+	_ = v.BindEnv("centipede.logfile.maxage", "CENTIPEDE_LOGFILE_MAXAGE")
 	_ = v.BindEnv("centipede.loglevel", "CENTIPEDE_LOGLEVEL")
+	_ = v.BindEnv("centipede.logwriter", "CENTIPEDE_LOGWRITER")
+	_ = v.BindEnv("centipede.node.env", "CENTIPEDE_NODE_ENV")
 
 	if err := v.ReadInConfig(); err != nil {
 		// Config file is optional; environment variables and defaults still apply.
@@ -277,6 +326,14 @@ func Validate() error {
 		problems = append(problems, fmt.Sprintf(
 			"centipede.db.type (or CENTIPEDE_DB_TYPE) is %q; it must be %q or %q",
 			Conf.DB.Type, DBTypePostgres, DBTypeSQLite))
+	}
+
+	// The limiter allows this many requests per second per client, so zero
+	// would refuse every request rather than lift the limit.
+	if Conf.API.RateLimit <= 0 {
+		problems = append(problems, fmt.Sprintf(
+			"centipede.api.rateLimit (or CENTIPEDE_API_RATE_LIMIT) must be a positive "+
+				"number of requests per second per client (got %d)", Conf.API.RateLimit))
 	}
 
 	var bad []string

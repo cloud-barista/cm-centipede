@@ -33,6 +33,8 @@ centipede:
     # Leave username and password empty when auth.enabled is false.
     username: ChangeMe
     password: ChangeMe
+    # Requests per second per client IP; must be positive.
+    # Override with CENTIPEDE_API_RATE_LIMIT.
     rateLimit: 20
   db:
     # Metadata store: postgres | sqlite. Empty means postgres.
