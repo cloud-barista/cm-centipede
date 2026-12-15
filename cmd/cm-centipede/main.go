@@ -32,9 +32,9 @@ func main() {
 	// 2. Logger
 	logger.Init()
 
-	// 3. Refuse the shipped placeholder credentials
+	// 3. Refuse the shipped placeholder credentials and an unusable db setting
 	if err := config.Validate(); err != nil {
-		log.Fatal().Err(err).Msg("placeholder credentials in configuration")
+		log.Fatal().Err(err).Msg("invalid configuration")
 	}
 
 	// 3a. Configured staging root, when one is set: a directory that cannot be

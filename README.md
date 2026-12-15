@@ -80,8 +80,8 @@ together with cm-centipede itself (built from the repository root `Dockerfile`).
 
 ```shell
 cp deployments/docker-compose/.env.example deployments/docker-compose/.env
-# Fill in CENTIPEDE_API_*, CENTIPEDE_ENCRYPTION_SECRET_KEY, BEETLE_API_*, TB_API_*,
-# SP_API_*, SP_POSTGRES_*, POSTGRES_*, TERRARIUM_API_*
+# Fill in CENTIPEDE_API_*, CENTIPEDE_ENCRYPTION_SECRET_KEY, CENTIPEDE_POSTGRES_*,
+# BEETLE_API_*, TB_API_*, SP_API_*, SP_POSTGRES_*, POSTGRES_*, TERRARIUM_API_*
 
 make up       # build cm-centipede and start every service (foreground)
 make init     # register the CSP credentials, once
@@ -97,11 +97,19 @@ make unseal   # after restarting an already-initialized stack (OpenBao comes bac
 make run
 ```
 
-Or, you can build and run it within Docker by this command.
+cm-centipede keeps its metadata in PostgreSQL by default (`db.postgres` in the
+configuration file, or the `CENTIPEDE_DB_POSTGRES_*` variables). To use a local
+SQLite file instead, set `db.type: sqlite` or `CENTIPEDE_DB_TYPE=sqlite`.
+
+Or, you can build and run it within Docker by this command. It keeps the
+metadata in SQLite under `./db`; to use PostgreSQL, drop `CENTIPEDE_DB_TYPE`
+and pass `CENTIPEDE_DB_POSTGRES_ENDPOINT`, `_DATABASE`, `_USER` and `_PASSWORD`.
 
 ```shell
 docker build -t cloudbaristaorg/cm-centipede:latest .
 docker run -p 8085:8085 \
+  -v $(pwd)/db:/app/db \
+  -e CENTIPEDE_DB_TYPE=sqlite \
   -e CENTIPEDE_SELF_ENDPOINT=0.0.0.0:8085 \
   -e CENTIPEDE_API_USERNAME=<api-username> \
   -e CENTIPEDE_API_PASSWORD=<api-password> \

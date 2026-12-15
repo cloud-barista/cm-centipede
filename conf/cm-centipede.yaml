@@ -1,7 +1,8 @@
 # Every value shipped as ChangeMe must be replaced before cm-centipede starts:
 # the server refuses to run while any of them is still "changeme" (compared
 # case-insensitively). Set them here or through the matching CENTIPEDE_*
-# environment variables.
+# environment variables. db.postgres.password is checked only when db.type is
+# postgres.
 centipede:
   self:
     endpoint: localhost:8085
@@ -34,7 +35,19 @@ centipede:
     password: ChangeMe
     rateLimit: 20
   db:
-    path: ./db/cm-centipede.db
+    # Metadata store: postgres | sqlite. Empty means postgres.
+    # Override with CENTIPEDE_DB_TYPE.
+    type: postgres
+    sqlite:
+      # Empty uses $CENTIPEDE_ROOT/db/cm-centipede.db.
+      # Override with CENTIPEDE_DB_SQLITE_PATH.
+      path: ./db/cm-centipede.db
+    postgres:
+      endpoint: localhost:5432   # host:port. CENTIPEDE_DB_POSTGRES_ENDPOINT
+      database: centipede        # CENTIPEDE_DB_POSTGRES_DATABASE
+      user: centipede            # CENTIPEDE_DB_POSTGRES_USER
+      password: ChangeMe         # CENTIPEDE_DB_POSTGRES_PASSWORD
+      sslmode: disable           # CENTIPEDE_DB_POSTGRES_SSLMODE
   migration:
     # Local directory transfers stage data under when they cannot go straight
     # from source to destination: a filesystem or object storage relay, a
