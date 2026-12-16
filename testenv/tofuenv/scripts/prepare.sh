@@ -187,6 +187,8 @@ ws_load "$CSP"
 ( set -a; . "$ROOT_DIR/.env"; set +a; ENV_FILE="$ROOT_DIR/.env"; assert_no_placeholder ) || exit 1
 # shellcheck source=./lib/db-engines.sh
 . "$SCRIPT_DIR/lib/db-engines.sh"
+# shellcheck source=./lib/azure-mongo.sh
+. "$SCRIPT_DIR/lib/azure-mongo.sh"
 
 ENGINE_REQ=""
 if [ -n "$ENGINE_ARG" ]; then
@@ -285,6 +287,9 @@ already_prepared() {
         cd "/work/'"$MODULE"'"
         tofu output 2>/dev/null || true
     ' | sed 's/^/  /'
+    if [ "$CSP" = "azure" ] && [ "$RESOURCE" = "database" ]; then
+        show_azure_mongo_direct "$MODULE"
+    fi
     echo
     echo "  Connection info  :  ./scripts/conn-info.sh ${CSP} ${RESOURCE} --prefix ${WS_PREFIX}"
     echo "  Re-apply anyway  :  ./scripts/prepare.sh ${CSP} ${RESOURCE}${2} --force"
@@ -405,6 +410,9 @@ if [ "$CSP" = "ncp" ] && [ "$RESOURCE" = "database" ]; then
 fi
 
 apply_module "$MODULE"
+if [ "$CSP" = "azure" ] && [ "$RESOURCE" = "database" ]; then
+    show_azure_mongo_direct "$MODULE"
+fi
 echo -e "${GREEN}=== done: ${CSP}/${RESOURCE} (prefix ${WS_PREFIX}) ===${NC}"
 echo "  Reveal a sensitive output (password, connection_uri, ...):"
 echo "    docker exec -e TF_WORKSPACE=${WS_PREFIX} ${RUNNER} bash -c 'cd /work/${MODULE} && tofu output -raw <output_name>'"

@@ -15,7 +15,8 @@ import (
 
 // ── Migration GORM models ────────────────────────────────────────────────────
 
-// Migration represents a migration execution unit persisted to SQLite.
+// Migration represents a migration execution unit persisted to the metadata
+// store (PostgreSQL or SQLite).
 //
 // Status values: "pending" | "running" | "completed" | "failed" | "cancelled"
 // ValidationStatus values: "passed" | "failed" | "not_run" | "running"

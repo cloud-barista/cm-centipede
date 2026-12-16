@@ -25,6 +25,9 @@ services:
         published: 8085
         protocol: tcp
     depends_on:
+      # Metadata store (CENTIPEDE_DB_TYPE=postgres, the default).
+      cm-centipede-postgres:
+        condition: service_healthy
       # CM-Honeybee has to be healthy first: it creates the RSA key mounted below.
       cm-honeybee:
         condition: service_healthy
@@ -61,10 +64,19 @@ services:
       - CENTIPEDE_TUMBLEBUG_USERNAME=${TB_API_USERNAME:?Please set TB_API_USERNAME}
       - CENTIPEDE_TUMBLEBUG_PASSWORD=${TB_API_PASSWORD:?Please set TB_API_PASSWORD}
       # Passphrase the stored connection credentials are encrypted with. Keep
-      # it with the db/ volume above: losing or changing either one makes every
+      # it with the metadata DB (the cm-centipede-postgres volume, or the db/
+      # volume above with sqlite): losing or changing either one makes every
       # stored credential unrecoverable.
-      - CENTIPEDE_ENCRYPTION_SECRET_KEY=${CENTIPEDE_ENCRYPTION_SECRET_KEY:?Please set CENTIPEDE_ENCRYPTION_SECRET_KEY}      
-      - CENTIPEDE_DB_PATH=/app/db/cm-centipede.db
+      - CENTIPEDE_ENCRYPTION_SECRET_KEY=${CENTIPEDE_ENCRYPTION_SECRET_KEY:?Please set CENTIPEDE_ENCRYPTION_SECRET_KEY}
+      # Metadata store: postgres (default) | sqlite.
+      - CENTIPEDE_DB_TYPE=${CENTIPEDE_DB_TYPE:-postgres}
+      - CENTIPEDE_DB_POSTGRES_ENDPOINT=cm-centipede-postgres:5432
+      - CENTIPEDE_DB_POSTGRES_DATABASE=${CENTIPEDE_POSTGRES_DB:-centipede}
+      - CENTIPEDE_DB_POSTGRES_USER=${CENTIPEDE_POSTGRES_USER:-centipede}
+      - CENTIPEDE_DB_POSTGRES_PASSWORD=${CENTIPEDE_POSTGRES_PASSWORD:?Please set CENTIPEDE_POSTGRES_PASSWORD}
+      - CENTIPEDE_DB_POSTGRES_SSLMODE=disable
+      # Used only with CENTIPEDE_DB_TYPE=sqlite. Must match the db/ volume above.
+      - CENTIPEDE_DB_SQLITE_PATH=/app/db/cm-centipede.db
       - CENTIPEDE_LOGFILE_PATH=/app/log/cm-centipede.log
       # Default staging root, used when a migration request names no stagingDir.
       # Must match the staging/ volume above.
@@ -83,6 +95,26 @@ services:
       test: ["CMD-SHELL", "curl -f -u $$CENTIPEDE_API_USERNAME:$$CENTIPEDE_API_PASSWORD http://localhost:8085/centipede/readyz"]
       <<: *default-healthcheck
     restart: unless-stopped
+
+  cm-centipede-postgres:
+    image: postgres:16-alpine
+    container_name: cm-centipede-postgres
+    restart: always
+    networks:
+      - cloud-barista
+    volumes:
+      - ./data/cm-centipede-container/postgres:/var/lib/postgresql/data
+    command: postgres -c max_connections=500      
+    environment:
+      - POSTGRES_USER=${CENTIPEDE_POSTGRES_USER:-centipede}
+      - POSTGRES_PASSWORD=${CENTIPEDE_POSTGRES_PASSWORD:?Please set CENTIPEDE_POSTGRES_PASSWORD}
+      - POSTGRES_DB=${CENTIPEDE_POSTGRES_DB:-centipede}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
 
   # ============================================================================
   # CM-Beetle (Infrastructure Migration)

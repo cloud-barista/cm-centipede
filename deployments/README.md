@@ -33,8 +33,8 @@ deployments/
 ```bash
 cd deployments/docker-compose
 cp .env.example .env
-# Fill in CENTIPEDE_API_*, CENTIPEDE_ENCRYPTION_SECRET_KEY, BEETLE_API_*, TB_API_*,
-# SP_API_*, SP_POSTGRES_*, POSTGRES_*, TERRARIUM_API_*.
+# Fill in CENTIPEDE_API_*, CENTIPEDE_ENCRYPTION_SECRET_KEY, CENTIPEDE_POSTGRES_*,
+# BEETLE_API_*, TB_API_*, SP_API_*, SP_POSTGRES_*, POSTGRES_*, TERRARIUM_API_*.
 
 cd ../..
 make up   # prepares volumes, starts+inits OpenBao, builds cm-centipede, starts everything
@@ -60,6 +60,7 @@ make unseal
 | Service                 | Purpose                                              | Port(s)        |
 | ----------------------- | ---------------------------------------------------- | -------------- |
 | `cm-centipede`          | Data migration — **built locally**                   | 8085           |
+| `cm-centipede-postgres` | CM-Centipede migration metadata                      | (internal)     |
 | `cm-beetle`             | Infrastructure migration — published image           | 8056           |
 | `cm-honeybee`           | Source computing info collector — published image    | 8081, 8082     |
 | `openbao-honeybee`      | Dedicated OpenBao for cm-honeybee's own secrets      | 8201 → 8200    |
@@ -78,6 +79,14 @@ passes `--build`) and starts once CM-Honeybee is healthy. Needs
 `.env`; `CENTIPEDE_MIGRATION_CONCURRENCY` is optional. It mounts CM-Honeybee's
 data directory read-only to read CM-Honeybee's RSA private key, which it needs
 to decrypt CM-Honeybee's API responses.
+
+CM-Centipede keeps its migration metadata in `cm-centipede-postgres` by
+default, which needs `CENTIPEDE_POSTGRES_PASSWORD` in `.env` (user and database
+default to `centipede`). Set `CENTIPEDE_DB_TYPE=sqlite` in `.env` to keep it in
+a SQLite file under `data/cm-centipede-container/db/` instead;
+`cm-centipede-postgres` still starts but goes unused. PostgreSQL reads
+`CENTIPEDE_POSTGRES_*` only when its data directory is first initialised, so
+changing the password in `.env` afterwards does not change it in the database.
 
 **CM-Beetle** runs the published `cloudbaristaorg/cm-beetle` image (not built
 locally) — CM-Centipede depends on it having already migrated the target
@@ -108,7 +117,7 @@ Run `make help` for the full list. Highlights:
 | `make unseal`         | Unseal OpenBao after a restart                                  |
 | `make status` / `ps`  | Show container status                                           |
 | `make logs`           | Follow logs for all services                                    |
-| `make clean-db`       | Remove CB-Tumblebug/CB-Spider metadata (keeps OpenBao)          |
+| `make clean-db`       | Remove CM-Centipede/CB-Tumblebug/CB-Spider data (keeps OpenBao) |
 | `make clean-all`      | Full reset, including both OpenBao instances (requires re-init) |
 
 ## Traefik (optional HTTPS reverse proxy)
@@ -143,8 +152,10 @@ make dev-ui    # npm install + Next.js dev server at http://localhost:3000
 ## Data & secrets
 
 - `data/` — persistent container data (DBs, logs, OpenBao storage), gitignored.
-- `data/cm-centipede-container/db/` pairs with `CENTIPEDE_ENCRYPTION_SECRET_KEY`:
-  losing or changing either one makes every stored credential unrecoverable.
+- CM-Centipede's metadata DB pairs with `CENTIPEDE_ENCRYPTION_SECRET_KEY`:
+  `data/cm-centipede-container/postgres/` by default, or
+  `data/cm-centipede-container/db/` with `CENTIPEDE_DB_TYPE=sqlite`. Losing or
+  changing either one makes every stored credential unrecoverable.
 - `openbao/secrets/openbao-init.json` — OpenBao's unseal key + root token
   (from `make init-openbao`), gitignored. Not recoverable if lost — you'd
   need `make clean-all` and to re-register credentials.

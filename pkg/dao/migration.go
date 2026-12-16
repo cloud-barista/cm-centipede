@@ -3,6 +3,7 @@ package dao
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/cloud-barista/cm-centipede/pkg/api/rest/model"
 	"github.com/cloud-barista/cm-centipede/pkg/connsec"
@@ -60,11 +61,16 @@ func applyMigrationFilter(q *gorm.DB, f model.MigrationListFilter) *gorm.DB {
 	// it. Passing the date through as text keeps both sides on one axis, and,
 	// unlike DATE(created_at), leaves the column bare so the created_at index
 	// still applies.
+	//
+	// PostgreSQL stores created_at as timestamptz and would read a text bound
+	// as midnight in the session TimeZone (UTC in a stock container), not the
+	// server's. There dateBound binds server-local midnight as a time.Time
+	// instead, which names one absolute instant whatever the session zone.
 	if f.DateFrom != "" {
-		q = q.Where("created_at >= ?", f.DateFrom)
+		q = q.Where("created_at >= ?", dateBound(f.DateFrom))
 	}
 	if f.DateToExcl != "" {
-		q = q.Where("created_at < ?", f.DateToExcl)
+		q = q.Where("created_at < ?", dateBound(f.DateToExcl))
 	}
 	if cond := categoryCondition(f.Category); cond != "" {
 		q = q.Where(cond)
@@ -72,10 +78,40 @@ func applyMigrationFilter(q *gorm.DB, f model.MigrationListFilter) *gorm.DB {
 	return q
 }
 
+// isPostgres reports whether the metadata store is PostgreSQL. Everything else
+// in this package is plain GORM and needs no dialect check.
+func isPostgres() bool {
+	return db.DB.Dialector.Name() == "postgres"
+}
+
+// dateBound returns a yyyy-mm-dd bound in the form the dialect compares
+// created_at against correctly: the text itself for SQLite, server-local
+// midnight as a time.Time for PostgreSQL (see applyMigrationFilter).
+func dateBound(s string) any {
+	if !isPostgres() {
+		return s
+	}
+	t, err := time.ParseInLocation(model.DateParamLayout, s, time.Local)
+	if err != nil {
+		// Not reached: the filter writes its bounds with DateParamLayout.
+		return s
+	}
+	return t
+}
+
 // planUnitCount is the SQL count of one unit array in the stored plan. The plan
 // column is JSON whose structure survives encryption (only the connection inside
 // each unit is replaced), and an empty array is omitted from it, hence IFNULL.
+//
+// On PostgreSQL the column is text, so it is cast to json and walked with ->.
+// json_array_length there fails on anything but an array, where SQLite returns
+// 0, so json_typeof guards it: one odd row must not fail the whole listing.
+// key is always one of the constants below, never request input.
 func planUnitCount(key string) string {
+	if isPostgres() {
+		v := "plan::json -> 'targetDataMigrationModel' -> '" + key + "'"
+		return "COALESCE(json_array_length(CASE WHEN json_typeof(" + v + ") = 'array' THEN " + v + " END), 0)"
+	}
 	return "IFNULL(json_array_length(plan, '$.targetDataMigrationModel." + key + "'), 0)"
 }
 

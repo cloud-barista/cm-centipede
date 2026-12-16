@@ -121,7 +121,8 @@ func VerifyEncryptionCanary() error {
 		return errors.New(
 			"encryption.secretKey does not match the key this database was encrypted with; " +
 				"every stored credential is unreadable under the current passphrase. " +
-				"Restore the original passphrase, or delete the database file to start over")
+				"Restore the original passphrase, or start over with an empty database " +
+				"(delete the SQLite file, or drop and recreate the PostgreSQL database)")
 	}
 	return nil
 }

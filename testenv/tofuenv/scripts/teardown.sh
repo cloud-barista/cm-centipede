@@ -328,11 +328,15 @@ destroy_module() {
 #   refresh-only apply re-reads what exists and recomputes every output, and it
 #   creates and changes nothing, so a .env edited since cannot touch the engines
 #   that stay - the same guarantee the targeted destroy was chosen for.
+#   The engines left are handed over as TF_VAR_<csp>_db_engines: without it the
+#   default (every engine) applies, and the outputs that index a removed engine's
+#   [0] fail on its empty resource list.
 refresh_outputs() {
-    local mod="$1"
+    local mod="$1" exports="$2"
     ws_exec bash -c '
         set -euo pipefail
         set -a; . /work/.env; set +a
+        '"$exports"'
         export VAULT_ADDR=http://openbao:8200
         cd "/work/'"$mod"'"
         . /work/scripts/lib/csp-env.sh
@@ -466,12 +470,14 @@ if has_managed_state "$MODULE"; then
     if [ "$PARTIAL" -eq 1 ]; then
         echo
         echo -e "${CYAN}=== refreshing outputs (refresh-only, nothing is changed) ===${NC}"
-        if refresh_outputs "$MODULE"; then
+        # The hint below quotes it again inside bash -c '...', so each ' becomes '\''.
+        KEEP_EXPORTS="$(db_engines_export "$KEEP")"
+        if refresh_outputs "$MODULE" "$KEEP_EXPORTS"; then
             echo -e "${GREEN}outputs updated: $(db_cli_names "$REMOVE") no longer listed.${NC}"
         else
             echo -e "${YELLOW}Warning: the outputs could not be refreshed and may still list $(db_cli_names "$REMOVE").${NC}" >&2
             echo "  Refresh them by hand (changes nothing):" >&2
-            echo "    docker exec -e TF_WORKSPACE=${WS_PREFIX} ${RUNNER} bash -c 'set -a; . /work/.env; set +a; export VAULT_ADDR=http://openbao:8200; cd /work/${MODULE} && . /work/scripts/lib/csp-env.sh && tofu apply -refresh-only -auto-approve'" >&2
+            echo "    docker exec -e TF_WORKSPACE=${WS_PREFIX} ${RUNNER} bash -c 'set -a; . /work/.env; set +a; ${KEEP_EXPORTS//\'/\'\\\'\'}; export VAULT_ADDR=http://openbao:8200; cd /work/${MODULE} && . /work/scripts/lib/csp-env.sh && tofu apply -refresh-only -auto-approve'" >&2
         fi
     fi
 else
